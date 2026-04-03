@@ -235,11 +235,23 @@ class MainView(Vertical):
             self.app.call_from_thread(self.update_status, "◼ SYSTEM: READY")
 
     def _generate_game(self, game_name: str, difficulty: str | None, description: str | None = None) -> None:
-        """Step 1 — ask the LLM for a script, then hand off to the debug loop."""
+        """Step 1 — ask the LLM for a script (streaming), then hand off to the debug loop."""
         from config import load_config
         client = BackendClient()
         self._emit("> Waiting for LLM…")
-        script = client.generate_game(game_name, difficulty=difficulty, description=description)
+
+        def on_status(stage: str) -> None:
+            self.app.call_from_thread(
+                self.update_status,
+                f"◼ GENERATING: {game_name} — {stage}…",
+            )
+
+        script = client.generate_game_streaming(
+            game_name,
+            difficulty=difficulty,
+            description=description,
+            on_status=on_status,
+        )
         if script is None:
             self.app.call_from_thread(
                 self.update_status, "◼ ERROR: generation failed"

@@ -1,6 +1,69 @@
+import json
 import re
 import requests
+from typing import Callable, Optional
 from config import Config, load_config
+
+
+# --------------------------------------------------------------------------- #
+# Stage detector
+# --------------------------------------------------------------------------- #
+
+# Patterns are checked top-to-bottom on each complete line; first match wins.
+# Returns a short uppercase label, or None if the line doesn't signal a stage.
+
+def detect_stage(line: str) -> Optional[str]:
+    """
+    Infer the current generation stage from a single line of streamed code.
+
+    Returns a short uppercase label suitable for the status bar, or None when
+    the line doesn't signal anything worth displaying.
+    """
+    s = line.strip()
+    if not s or s.startswith("#") or s.startswith("```"):
+        return None
+
+    # ── Imports ───────────────────────────────────────────────────────
+    if re.match(r'^(import|from)\s+\w', s):
+        return "INITIALIZING"
+
+    # ── pygame.init() ─────────────────────────────────────────────────
+    if "pygame.init()" in s:
+        return "STARTING PYGAME"
+
+    # ── Display setup ─────────────────────────────────────────────────
+    if "display.set_mode" in s or "display.set_caption" in s:
+        return "SETTING UP DISPLAY"
+
+    # ── Class definitions ─────────────────────────────────────────────
+    m = re.match(r'^class\s+(\w+)', s)
+    if m:
+        return f"WRITING CLASS {m.group(1).upper()}"
+
+    # ── Function / method definitions (skip dunders) ──────────────────
+    m = re.match(r'^def\s+(\w+)', s)
+    if m:
+        name = m.group(1)
+        if not (name.startswith("__") and name.endswith("__")):
+            return f"WRITING {name.upper()}"
+
+    # ── Main game loop ────────────────────────────────────────────────
+    if re.match(r'^while\s+(running|True|game_running|not\s+done)\s*:', s):
+        return "WRITING GAME LOOP"
+
+    # ── Event handling ────────────────────────────────────────────────
+    if "event.get()" in s:
+        return "WRITING INPUT HANDLER"
+
+    # ── Rendering ─────────────────────────────────────────────────────
+    if "display.flip()" in s or "display.update()" in s:
+        return "RENDERING"
+
+    # ── Cleanup ───────────────────────────────────────────────────────
+    if "pygame.quit()" in s:
+        return "FINALIZING"
+
+    return None
 
 
 class BackendClient:
@@ -73,6 +136,104 @@ class BackendClient:
 
         except requests.exceptions.RequestException as e:
             print(f"Request failed: {e}")
+            return None
+
+    def generate_game_streaming(
+        self,
+        game_name: str,
+        difficulty: Optional[str] = None,
+        description: Optional[str] = None,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> Optional[str]:
+        """
+        Stream a game-generation request, firing *on_status* as each new stage
+        is detected in the arriving tokens.
+
+        Parameters
+        ----------
+        game_name:   Name of the game to generate.
+        difficulty:  Optional difficulty hint.
+        description: Optional free-text direction (capped at 120 chars).
+        on_status:   Called with a short uppercase label each time the
+                     detected stage changes.  Never called for duplicate
+                     consecutive stages or unrecognised lines.
+
+        Returns
+        -------
+        The complete generated script, or None on error.
+        """
+        user_content = (
+            f"Create a {game_name} game in Pygame. "
+            "No external assets. No markdown. Output the full Python script only."
+        )
+        if difficulty:
+            user_content += (
+                f" Difficulty level: {difficulty}. "
+                "Adjust game speed, number of enemies, lives, etc. accordingly."
+            )
+        if description:
+            user_content += f" Additional direction: {description[:120]}"
+
+        payload = {
+            "model": self.config.model,
+            "messages": [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user",   "content": user_content},
+            ],
+            "temperature": self.config.temperature,
+            "max_tokens":  self.config.max_tokens,
+            "stream":      True,
+        }
+
+        try:
+            with requests.post(
+                f"{self.config.backend_url}/v1/chat/completions",
+                json=payload,
+                timeout=self.config.timeout,
+                stream=True,
+            ) as response:
+                if response.status_code != 200:
+                    print(f"Streaming error: {response.status_code}")
+                    return None
+
+                full_content = ""
+                line_buf = ""          # accumulates chars between newlines
+                last_stage: Optional[str] = None
+
+                for raw in response.iter_lines():
+                    if not raw:
+                        continue
+                    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                    if not text.startswith("data: "):
+                        continue
+                    data_str = text[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                        delta = chunk["choices"][0]["delta"].get("content", "")
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+
+                    if not delta:
+                        continue
+
+                    full_content += delta
+                    line_buf     += delta
+
+                    # Flush complete lines and run stage detection on each
+                    while "\n" in line_buf:
+                        complete, line_buf = line_buf.split("\n", 1)
+                        stage = detect_stage(complete)
+                        if stage and stage != last_stage:
+                            last_stage = stage
+                            if on_status:
+                                on_status(stage)
+
+                return self._strip_code_fence(full_content) if full_content else None
+
+        except requests.exceptions.RequestException as e:
+            print(f"Streaming request failed: {e}")
             return None
 
     @staticmethod
