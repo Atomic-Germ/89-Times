@@ -3,6 +3,7 @@ import re
 import requests
 from typing import Callable, Optional
 from config import Config, load_config
+from patcher import apply_patches, has_patches, parse_patches
 
 
 # --------------------------------------------------------------------------- #
@@ -253,6 +254,30 @@ class BackendClient:
             text = text[:close_fence.start()]
         return text.strip()
 
+    # System prompt that instructs the model to use SEARCH/REPLACE blocks.
+    # Includes a clear fallback instruction so the model can choose a full
+    # rewrite when the fix is too large to express surgically.
+    _FIX_SYSTEM = (
+        "You are a Python debugging expert specialising in Pygame games.\n\n"
+        "Express fixes as SEARCH/REPLACE blocks — this keeps changes minimal "
+        "and reduces the chance of introducing new errors:\n\n"
+        "    <<<SEARCH>>>\n"
+        "    exact lines from the original script (copy indentation faithfully)\n"
+        "    <<<REPLACE>>>\n"
+        "    corrected replacement lines\n"
+        "    <<<END>>>\n\n"
+        "Rules:\n"
+        "  - Use one block per distinct fix location.\n"
+        "  - The SEARCH text must match the original exactly — same indentation, "
+        "same whitespace.\n"
+        "  - Keep each block as small as possible: fix only the broken lines.\n"
+        "  - Use multiple blocks when fixes are in different parts of the file.\n"
+        "  - If the fix requires changing more than ~30 % of the script, output "
+        "the complete corrected Python script instead (no blocks).\n"
+        "  - Output ONLY the blocks (or the full script) — no prose, no "
+        "explanation, no markdown fences."
+    )
+
     def fix_game(
         self,
         script: str,
@@ -264,12 +289,18 @@ class BackendClient:
         """
         Ask the LLM to fix a crashed Pygame script.
 
+        The model is first prompted for surgical SEARCH/REPLACE blocks.  If the
+        response contains valid blocks that apply cleanly, only the patched
+        lines change.  If blocks are absent or fail to apply (search text not
+        found), the full response is used as a complete-script rewrite — giving
+        the same behaviour as the original single-shot approach.
+
         Parameters
         ----------
         script:     The Python source that crashed.
         error:      Captured stderr / traceback text.
         game_name:  Used in the prompt for context.
-        model:      Model override — pass the fallback model ID here.
+        model:      Model override (e.g. the fallback model ID).
 
         Returns
         -------
@@ -277,26 +308,16 @@ class BackendClient:
         """
         effective_model = model or self.config.model
         user_content = (
-            f"The following Pygame game called '{game_name}' crashed with this error:\n\n"
+            f"The following Pygame game called '{game_name}' crashed:\n\n"
             f"{error}\n\n"
-            f"Here is the full code:\n\n```python\n{script}\n```\n\n"
-            "Return the complete fixed Python script. "
-            "Output only the Python code — no explanation, no markdown fences."
+            f"Original script:\n\n```python\n{script}\n```"
         )
         try:
             payload = {
                 "model": effective_model,
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a Python debugging expert specialising in Pygame games. "
-                            "When given a broken Pygame script and its error output, you return "
-                            "a corrected, complete, self-contained Python script. "
-                            "Output ONLY the fixed Python code — no explanation, no markdown."
-                        ),
-                    },
-                    {"role": "user", "content": user_content},
+                    {"role": "system", "content": self._FIX_SYSTEM},
+                    {"role": "user",   "content": user_content},
                 ],
                 "temperature": self.config.temperature,
                 "max_tokens":  self.config.max_tokens,
@@ -306,12 +327,27 @@ class BackendClient:
                 json=payload,
                 timeout=self.config.timeout,
             )
-            if response.status_code == 200:
-                raw = response.json()["choices"][0]["message"]["content"]
-                return self._strip_code_fence(raw)
-            else:
+            if response.status_code != 200:
                 print(f"Fix request error: {response.status_code} - {response.text}")
                 return None
+
+            raw = response.json()["choices"][0]["message"]["content"]
+
+            # ── Try surgical patch first ──────────────────────────────────────
+            if has_patches(raw):
+                patches = parse_patches(raw)
+                patched = apply_patches(script, patches)
+                if patched is not None:
+                    return patched
+                # Blocks found but didn't apply — log and fall through
+                print(
+                    f"[fix_game] {len(patches)} patch block(s) found but "
+                    "failed to apply; falling back to full-script rewrite."
+                )
+
+            # ── Fall back: treat response as a full script rewrite ────────────
+            return self._strip_code_fence(raw)
+
         except requests.exceptions.RequestException as e:
             print(f"Fix request failed: {e}")
             return None
