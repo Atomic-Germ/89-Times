@@ -158,3 +158,36 @@ class TestIsServerRunning:
         assert "/v1/models" in call_url, (
             f"Expected URL to contain '/v1/models', got: {call_url}"
         )
+
+
+class TestGenerateGameDescription:
+
+    def test_description_included_in_prompt(self):
+        """Description text must appear in the user message sent to the LLM."""
+        mock_resp = _mock_response(200, _chat_response("import pygame"))
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            _make_client().generate_game("Breakout", description="with boss fights")
+        payload = mock_post.call_args[1]["json"]
+        user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+        assert "with boss fights" in user_msg
+
+    def test_description_absent_when_none(self):
+        """No extra text must appear when description is not provided."""
+        mock_resp = _mock_response(200, _chat_response("import pygame"))
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            _make_client().generate_game("Pong")
+        payload = mock_post.call_args[1]["json"]
+        user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+        assert "Additional direction" not in user_msg
+
+    def test_description_truncated_to_120_in_prompt(self):
+        """Oversized descriptions are truncated before reaching the LLM."""
+        long_desc = "z" * 200
+        mock_resp = _mock_response(200, _chat_response("import pygame"))
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            _make_client().generate_game("Tetris", description=long_desc)
+        payload = mock_post.call_args[1]["json"]
+        user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+        # The prompt must not contain more than 120 z's
+        assert "z" * 121 not in user_msg
+        assert "z" * 120 in user_msg

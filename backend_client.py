@@ -21,13 +21,15 @@ class BackendClient:
     def __init__(self, config: Config | None = None):
         self.config = config if config is not None else load_config()
 
-    def generate_game(self, game_name: str, difficulty: str | None = None) -> str | None:
+    def generate_game(self, game_name: str, difficulty: str | None = None, description: str | None = None) -> str | None:
         """
         Send a chat-completions request to generate a Pygame script.
 
         Args:
-            game_name:  The name of the game to generate (e.g. "BreakOut").
-            difficulty: Optional difficulty hint — "easy", "medium", or "hard".
+            game_name:   The name of the game to generate (e.g. "BreakOut").
+            difficulty:  Optional difficulty hint — "easy", "medium", or "hard".
+            description: Optional free-text direction, up to 120 chars
+                         (e.g. "with boss fights", "top-down perspective").
 
         Returns:
             The generated script as a string, or None on error.
@@ -41,6 +43,8 @@ class BackendClient:
                 f" Difficulty level: {difficulty}. "
                 "Adjust game speed, number of enemies, lives, etc. accordingly."
             )
+        if description:
+            user_content += f" Additional direction: {description[:120]}"
 
         try:
             payload = {

@@ -11,8 +11,8 @@ from collections import deque
 # ------------------------------------------------------------------ #
 
 HELP_TEXT: dict[str, str] = {
-    "run/start/create/make/generate/play/new <name>": "Generate and launch a game",
-    "run <easy|medium|hard> <name>":                  "Generate with a difficulty setting",
+    "run/start/create/make/generate/play/new <name> [desc]": "Generate and launch a game (desc up to 120 chars)",
+    "run <easy|medium|hard> <name> [desc]":                  "Generate with a difficulty setting",
     "list":                                            "List all saved games in your library",
     "load <name>":                                     "Run a previously saved game",
     "preview <name>":                                  "Print a saved game's script without running it",

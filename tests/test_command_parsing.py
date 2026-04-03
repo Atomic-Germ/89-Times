@@ -79,3 +79,66 @@ class TestParseGameCommand:
     def test_extra_words(self):
         """A verb embedded in a longer sentence still extracts the game name."""
         assert parse_game_command("please run BreakOut for me") == "BreakOut"
+
+
+# ── Description parsing ──────────────────────────────────────────────────
+
+import re as _re
+_VERB_RE = _re.compile(r'^(run|start|create|make|generate|play|new)\b', _re.IGNORECASE)
+_DIFFS   = {"easy", "medium", "hard"}
+
+def _parse_full(command: str) -> tuple[str | None, str | None, str | None]:
+    """Return (game_name, difficulty, description) from a generate command."""
+    verb_m = _VERB_RE.match(command)
+    if not verb_m:
+        return None, None, None
+    remainder = _VERB_RE.sub("", command).strip()
+    parts = remainder.split(None, 1)
+    difficulty = None
+    if parts and parts[0].lower() in _DIFFS:
+        difficulty = parts[0].lower()
+        remainder  = parts[1] if len(parts) > 1 else ""
+    name_m = _re.match(r'(\w+)(.*)', remainder, _re.DOTALL)
+    if not name_m:
+        return None, difficulty, None
+    game_name   = name_m.group(1).capitalize()
+    description = name_m.group(2).strip()[:120] or None
+    return game_name, difficulty, description
+
+
+class TestDescriptionParsing:
+
+    def test_name_only(self):
+        name, diff, desc = _parse_full("run Breakout")
+        assert name == "Breakout"
+        assert diff is None
+        assert desc is None
+
+    def test_description_after_name(self):
+        name, diff, desc = _parse_full("run Breakout with boss fights")
+        assert name == "Breakout"
+        assert diff is None
+        assert desc == "with boss fights"
+
+    def test_difficulty_and_description(self):
+        name, diff, desc = _parse_full("run hard Breakout with boss fights")
+        assert name == "Breakout"
+        assert diff == "hard"
+        assert desc == "with boss fights"
+
+    def test_description_capped_at_120_chars(self):
+        long_desc = "x " * 100  # 200 chars
+        name, _, desc = _parse_full(f"run Pong {long_desc}")
+        assert name == "Pong"
+        assert len(desc) == 120
+
+    def test_multiword_description(self):
+        name, _, desc = _parse_full("create SpaceInvaders top-down perspective with power-ups")
+        assert name == "Spaceinvaders"
+        assert desc == "top-down perspective with power-ups"
+
+    def test_game_name_still_used_for_saving(self):
+        """Description must NOT bleed into the game name."""
+        name, _, desc = _parse_full("generate Tetris but cooperative multiplayer")
+        assert name == "Tetris"
+        assert "cooperative" in desc

@@ -170,19 +170,22 @@ class MainView(Vertical):
                 difficulty = parts[0].lower()
                 remainder = parts[1] if len(parts) > 1 else ""
             # First remaining word is the game name
-            name_m = re.match(r'(\w+)', remainder)
+            name_m = re.match(r'(\w+)(.*)', remainder, re.DOTALL)
             if name_m:
                 game_name = name_m.group(1).capitalize()
+                description_raw = name_m.group(2).strip()
+                description: str | None = description_raw[:120] if description_raw else None
                 diff_label = f" [{difficulty}]" if difficulty else ""
+                desc_label = f": {description}" if description else ""
                 self.update_status(
-                    f"◼ GENERATING: {game_name}{diff_label}…  |  MODEL: introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit"
+                    f"◼ GENERATING: {game_name}{diff_label}…"
                 )
                 output.add_output(
-                    f"> Generating {game_name}{diff_label}…  please wait"
+                    f"> Generating {game_name}{diff_label}{desc_label}…  please wait"
                 )
                 thread = threading.Thread(
                     target=self._generate_game,
-                    args=(game_name, difficulty),
+                    args=(game_name, difficulty, description),
                     daemon=True,
                 )
                 thread.start()
@@ -231,12 +234,12 @@ class MainView(Vertical):
         else:
             self.app.call_from_thread(self.update_status, "◼ SYSTEM: READY")
 
-    def _generate_game(self, game_name: str, difficulty: str | None) -> None:
+    def _generate_game(self, game_name: str, difficulty: str | None, description: str | None = None) -> None:
         """Step 1 — ask the LLM for a script, then hand off to the debug loop."""
         from config import load_config
         client = BackendClient()
         self._emit("> Waiting for LLM…")
-        script = client.generate_game(game_name, difficulty=difficulty)
+        script = client.generate_game(game_name, difficulty=difficulty, description=description)
         if script is None:
             self.app.call_from_thread(
                 self.update_status, "◼ ERROR: generation failed"
