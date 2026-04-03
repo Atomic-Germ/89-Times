@@ -25,12 +25,12 @@ except ImportError:
 @dataclass
 class Config:
     backend_url: str   = "http://localhost:8080"
-    model:       str   = "local-model"
+    model:       str   = "bat2140/Qwen3-4B-Instruct-2507-mlx-8Bit"
     timeout:     int   = 1200
     temperature: float = 0.7
     max_tokens:  int   = 8192
     max_retries: int   = 3    # debug-loop retry count before offering fallback
-    fallback_model: str = "" # smarter model for the final retry (e.g. "gpt-4o")
+    fallback_model: str = "introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit" # smarter model for the final retry (e.g. "gpt-4o")
 
 # ------------------------------------------------------------------ #
 # Paths

@@ -44,7 +44,7 @@ class MainView(Vertical):
     # ------------------------------------------------------------------ #
 
     def compose(self) -> ComposeResult:
-        yield StatusBar("◼ SYSTEM: READY  |  MODEL: introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit", id="status_bar")
+        yield StatusBar("◼ SYSTEM: READY  |  MODEL: READY", id="status_bar")
         yield OutputView(id="output_view")
         yield Input(placeholder=">_ ", id="prompt")
 
@@ -116,8 +116,12 @@ class MainView(Vertical):
                 output.add_output(f"> ERROR: No saved game named '{name}'.")
             else:
                 output.add_output(f"> Launching saved game: {name}")
-                self._run_script(script)
-                self.update_status(f"◼ RUNNING: {name}  |  MODEL: introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit")
+                self.update_status(f"◼ LOADING: {name}")
+                threading.Thread(
+                    target=self._run_script_with_debug_loop,
+                    args=(script, name),
+                    daemon=True,
+                ).start()
             return
 
         # ── preview <name> ────────────────────────────────────────────
@@ -189,6 +193,43 @@ class MainView(Vertical):
     # ------------------------------------------------------------------ #
     # Backend generation + debug loop (runs in a thread)
     # ------------------------------------------------------------------ #
+
+    def _run_script_with_debug_loop(self, script: str, game_name: str) -> None:
+        """Launch an already-in-hand script through the crash-detection loop.
+
+        Used by the `load` command so saved games get the same retry/fallback
+        treatment as freshly generated ones.
+        """
+        from config import load_config
+        cfg = load_config()
+        client = BackendClient()
+        runner = GameRunner(
+            max_retries=cfg.max_retries,
+            crash_wait=4.0,
+        )
+        fallback = cfg.fallback_model.strip() or None
+
+        outcome, final_script = runner.run_with_debug_loop(
+            script=script,
+            game_name=game_name,
+            backend_client=client,
+            status_cb=self._emit,
+            fallback_model=fallback,
+        )
+
+        if outcome == "success":
+            self.app.call_from_thread(
+                self.update_status, f"◼ RUNNING: {game_name}"
+            )
+        elif outcome == "max_retries":
+            self.app.call_from_thread(
+                self._set_pending_fallback, final_script, game_name, ""
+            )
+            self.app.call_from_thread(
+                self.update_status, "◼ AWAITING DECISION"
+            )
+        else:
+            self.app.call_from_thread(self.update_status, "◼ SYSTEM: READY")
 
     def _generate_game(self, game_name: str, difficulty: str | None) -> None:
         """Step 1 — ask the LLM for a script, then hand off to the debug loop."""
