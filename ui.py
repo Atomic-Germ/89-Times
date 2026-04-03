@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import subprocess
-import tempfile
 import threading
-
 import re
 
 from textual.app import ComposeResult
@@ -13,6 +10,7 @@ from textual.widgets import Input, Label, Static
 
 from backend_client import BackendClient
 from commands import HELP_TEXT, CommandHistory
+from game_runner import GameRunner
 from library import GameLibrary
 
 _DIFFICULTIES = {"easy", "medium", "hard"}
@@ -36,13 +34,17 @@ class MainView(Vertical):
         super().__init__(**kwargs)
         self._history = CommandHistory()
         self._library = GameLibrary()
+        # Set when the debug loop hits max_retries and a fallback model is available.
+        # Holds (last_script, game_name, last_error) while we wait for the user
+        # to type 'fallback' or 'give up'.
+        self._pending_fallback: tuple[str, str, str] | None = None
 
     # ------------------------------------------------------------------ #
     # Layout
     # ------------------------------------------------------------------ #
 
     def compose(self) -> ComposeResult:
-        yield StatusBar("◼ SYSTEM: READY  |  MODEL: llama.cpp", id="status_bar")
+        yield StatusBar("◼ SYSTEM: READY  |  MODEL: introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit", id="status_bar")
         yield OutputView(id="output_view")
         yield Input(placeholder=">_ ", id="prompt")
 
@@ -55,7 +57,11 @@ class MainView(Vertical):
         if command:
             self._history.push(command)
             event.input.clear()
-            self.handle_command(command)
+            # If we're waiting for a fallback decision, intercept all input here.
+            if self._pending_fallback is not None:
+                self._handle_fallback_decision(command)
+            else:
+                self.handle_command(command)
 
     def on_key(self, event: Key) -> None:
         """Arrow-up / arrow-down navigate command history in the prompt."""
@@ -111,7 +117,7 @@ class MainView(Vertical):
             else:
                 output.add_output(f"> Launching saved game: {name}")
                 self._run_script(script)
-                self.update_status(f"◼ RUNNING: {name}  |  MODEL: llama.cpp")
+                self.update_status(f"◼ RUNNING: {name}  |  MODEL: introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit")
             return
 
         # ── preview <name> ────────────────────────────────────────────
@@ -165,7 +171,7 @@ class MainView(Vertical):
                 game_name = name_m.group(1).capitalize()
                 diff_label = f" [{difficulty}]" if difficulty else ""
                 self.update_status(
-                    f"◼ GENERATING: {game_name}{diff_label}…  |  MODEL: llama.cpp"
+                    f"◼ GENERATING: {game_name}{diff_label}…  |  MODEL: introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit"
                 )
                 output.add_output(
                     f"> Generating {game_name}{diff_label}…  please wait"
@@ -181,45 +187,130 @@ class MainView(Vertical):
         output.add_output(f"> Unknown command: {command}  (type 'help' for commands)")
 
     # ------------------------------------------------------------------ #
-    # Backend generation (runs in a thread)
+    # Backend generation + debug loop (runs in a thread)
     # ------------------------------------------------------------------ #
 
     def _generate_game(self, game_name: str, difficulty: str | None) -> None:
+        """Step 1 — ask the LLM for a script, then hand off to the debug loop."""
+        from config import load_config
         client = BackendClient()
+        self._emit("> Waiting for LLM…")
         script = client.generate_game(game_name, difficulty=difficulty)
-        if script:
-            self.app.call_from_thread(self._on_script_ready, game_name, script)
-        else:
-            self.app.call_from_thread(self._on_generate_failed, game_name)
+        if script is None:
+            self.app.call_from_thread(
+                self.update_status, "◼ ERROR: generation failed"
+            )
+            self._emit(f"> ERROR: backend returned no script for '{game_name}'.")
+            return
 
-    def _on_script_ready(self, game_name: str, script: str) -> None:
-        output = self.query_one("#output_view", OutputView)
-        output.add_output(f"> Script received. Saving and launching {game_name}…")
-        # Persist to library
+        line_count = len(script.splitlines())
+        self._emit(f"> Script received ({line_count} lines). Saving to library…")
         self._library.save_game(game_name, script)
-        # Launch in a subprocess
-        self._run_script(script)
-        self.update_status(f"◼ RUNNING: {game_name}  |  MODEL: llama.cpp")
 
-    def _on_generate_failed(self, game_name: str) -> None:
-        self.update_status("◼ ERROR: Generation failed  |  MODEL: llama.cpp")
-        self.query_one("#output_view", OutputView).add_output(
-            f"> ERROR: Could not generate {game_name}. Is the backend running?"
+        # Step 2 — run with crash detection + retry loop
+        cfg = load_config()
+        runner = GameRunner(
+            max_retries=cfg.max_retries,
+            crash_wait=4.0,
         )
+        fallback = cfg.fallback_model.strip() or None
+
+        outcome, final_script = runner.run_with_debug_loop(
+            script=script,
+            game_name=game_name,
+            backend_client=client,
+            status_cb=self._emit,
+            fallback_model=fallback,
+        )
+
+        if outcome == "success":
+            self.app.call_from_thread(
+                self.update_status, f"◼ RUNNING: {game_name}"
+            )
+        elif outcome == "max_retries":
+            # Store state — next user input will be their decision
+            self.app.call_from_thread(
+                self._set_pending_fallback, final_script, game_name, ""
+            )
+            self.app.call_from_thread(
+                self.update_status, "◼ AWAITING DECISION"
+            )
+        else:  # gave_up / no_backend
+            self.app.call_from_thread(
+                self.update_status, "◼ SYSTEM: READY"
+            )
+
+    def _set_pending_fallback(
+        self, script: str, game_name: str, last_error: str
+    ) -> None:
+        """Store fallback state (must be called on the main thread)."""
+        self._pending_fallback = (script, game_name, last_error)
+
+    def _handle_fallback_decision(self, command: str) -> None:
+        """
+        Handle the user's response after the debug loop hits max_retries.
+        Expected inputs: 'fallback' (or 'f') — or 'give up' / 'quit' / 'stop'.
+        """
+        assert self._pending_fallback is not None
+        script, game_name, last_error = self._pending_fallback
+        output = self.query_one("#output_view", OutputView)
+        cmd = command.lower().strip()
+
+        if cmd in ("fallback", "f"):
+            from config import load_config
+            cfg = load_config()
+            fallback_model = cfg.fallback_model.strip()
+            if not fallback_model:
+                output.add_output(
+                    "> No fallback_model set in ~/.retrotv/config.toml\n"
+                    ">   Add:  fallback_model = \"<model-id>\"  then type 'fallback' again."
+                )
+                return
+            self._pending_fallback = None
+            self.update_status(f"◼ FALLBACK: {fallback_model}")
+            threading.Thread(
+                target=self._run_fallback,
+                args=(script, game_name, last_error, fallback_model),
+                daemon=True,
+            ).start()
+
+        elif cmd in ("give up", "giveup", "quit", "q", "stop"):
+            self._pending_fallback = None
+            self.update_status("◼ SYSTEM: READY")
+            output.add_output("> OK — gave up. Type a new game command whenever you're ready.")
+
+        else:
+            output.add_output(
+                ">   Type  fallback  to retry with the smarter model,"
+            )
+            output.add_output(">   or    give up   to stop.")
+
+    def _run_fallback(
+        self, script: str, game_name: str, last_error: str, fallback_model: str
+    ) -> None:
+        """Final fallback attempt — runs in a background thread."""
+        client = BackendClient()
+        runner = GameRunner()
+        outcome, final_script = runner.run_with_fallback_model(
+            script=script,
+            last_error=last_error,
+            game_name=game_name,
+            backend_client=client,
+            status_cb=self._emit,
+            fallback_model=fallback_model,
+        )
+        status = f"◼ RUNNING: {game_name}" if outcome == "success" else "◼ SYSTEM: READY"
+        self.app.call_from_thread(self.update_status, status)
 
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _run_script(script: str) -> None:
-        """Write *script* to a temp file and launch it detached."""
-        tmp = tempfile.NamedTemporaryFile(
-            suffix=".py", delete=False, mode="w"
+    def _emit(self, text: str) -> None:
+        """Thread-safe: append *text* to the output view."""
+        self.app.call_from_thread(
+            self.query_one("#output_view", OutputView).add_output, text
         )
-        tmp.write(script)
-        tmp.close()
-        subprocess.Popen(["python", tmp.name])
 
     def update_status(self, status: str) -> None:
         self.query_one("#status_bar", StatusBar).update(status)

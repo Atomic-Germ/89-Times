@@ -24,11 +24,13 @@ except ImportError:
 
 @dataclass
 class Config:
-    backend_url: str  = "http://localhost:8080"
-    model:       str  = "local-model"
-    timeout:     int  = 120
+    backend_url: str   = "http://localhost:8080"
+    model:       str   = "local-model"
+    timeout:     int   = 1200
     temperature: float = 0.7
-    max_tokens:  int  = 4096
+    max_tokens:  int   = 8192
+    max_retries: int   = 3    # debug-loop retry count before offering fallback
+    fallback_model: str = "" # smarter model for the final retry (e.g. "gpt-4o")
 
 # ------------------------------------------------------------------ #
 # Paths
@@ -50,11 +52,13 @@ _EXAMPLE_CONFIG = """\
 # RetroTV Game Generator — configuration
 # Edit and save; changes take effect on next launch.
 
-backend_url = "http://localhost:8080"
-model       = "local-model"
-timeout     = 120
-temperature = 0.7
-max_tokens  = 4096
+backend_url    = "http://localhost:8080"
+model          = "local-model"
+timeout        = 1200
+temperature    = 0.7
+max_tokens     = 8192
+max_retries    = 3
+# fallback_model = "gpt-4o"   # uncomment + set to enable smarter-model fallback
 """
 
 # ------------------------------------------------------------------ #
@@ -81,10 +85,12 @@ def load_config() -> Config:
             data = tomllib.load(fh)
         return Config(
             backend_url=data.get("backend_url", Config.backend_url),
-            model=data.get("model",       Config.model),
-            timeout=int(data.get("timeout",    Config.timeout)),
+            model=data.get("model",             Config.model),
+            timeout=int(data.get("timeout",      Config.timeout)),
             temperature=float(data.get("temperature", Config.temperature)),
-            max_tokens=int(data.get("max_tokens", Config.max_tokens)),
+            max_tokens=int(data.get("max_tokens",     Config.max_tokens)),
+            max_retries=int(data.get("max_retries",   Config.max_retries)),
+            fallback_model=str(data.get("fallback_model", Config.fallback_model)),
         )
     except Exception:
         return Config()
@@ -93,11 +99,13 @@ def load_config() -> Config:
 def save_config(config: Config) -> None:
     """Write *config* back to ~/.retrotv/config.toml."""
     lines = [
-        "# RetroTV Game Generator — configuration\n\n",
-        f'backend_url = "{config.backend_url}"\n',
-        f'model       = "{config.model}"\n',
-        f"timeout     = {config.timeout}\n",
-        f"temperature = {config.temperature}\n",
-        f"max_tokens  = {config.max_tokens}\n",
+        "# RetroTV Game Generator \u2014 configuration\n\n",
+        f'backend_url    = "{config.backend_url}"\n',
+        f'model          = "{config.model}"\n',
+        f"timeout        = {config.timeout}\n",
+        f"temperature    = {config.temperature}\n",
+        f"max_tokens     = {config.max_tokens}\n",
+        f"max_retries    = {config.max_retries}\n",
+        f'fallback_model = "{config.fallback_model}"\n',
     ]
     _config_path().write_text("".join(lines), encoding="utf-8")

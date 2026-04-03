@@ -88,11 +88,74 @@ class BackendClient:
             text = text[:close_fence.start()]
         return text.strip()
 
+    def fix_game(
+        self,
+        script: str,
+        error: str,
+        game_name: str,
+        *,
+        model: str | None = None,
+    ) -> str | None:
+        """
+        Ask the LLM to fix a crashed Pygame script.
+
+        Parameters
+        ----------
+        script:     The Python source that crashed.
+        error:      Captured stderr / traceback text.
+        game_name:  Used in the prompt for context.
+        model:      Model override — pass the fallback model ID here.
+
+        Returns
+        -------
+        Fixed Python script string, or None on error.
+        """
+        effective_model = model or self.config.model
+        user_content = (
+            f"The following Pygame game called '{game_name}' crashed with this error:\n\n"
+            f"{error}\n\n"
+            f"Here is the full code:\n\n```python\n{script}\n```\n\n"
+            "Return the complete fixed Python script. "
+            "Output only the Python code — no explanation, no markdown fences."
+        )
+        try:
+            payload = {
+                "model": effective_model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a Python debugging expert specialising in Pygame games. "
+                            "When given a broken Pygame script and its error output, you return "
+                            "a corrected, complete, self-contained Python script. "
+                            "Output ONLY the fixed Python code — no explanation, no markdown."
+                        ),
+                    },
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": self.config.temperature,
+                "max_tokens":  self.config.max_tokens,
+            }
+            response = requests.post(
+                f"{self.config.backend_url}/v1/chat/completions",
+                json=payload,
+                timeout=self.config.timeout,
+            )
+            if response.status_code == 200:
+                raw = response.json()["choices"][0]["message"]["content"]
+                return self._strip_code_fence(raw)
+            else:
+                print(f"Fix request error: {response.status_code} - {response.text}")
+                return None
+        except requests.exceptions.RequestException as e:
+            print(f"Fix request failed: {e}")
+            return None
+
     def is_server_running(self) -> bool:
-        """Check if the LLM server is reachable."""
+        """Check if the LLM server is reachable via GET /v1/models."""
         try:
             response = requests.get(
-                f"{self.config.backend_url}/health", timeout=5
+                f"{self.config.backend_url}/v1/models", timeout=5
             )
             return response.status_code == 200
         except requests.exceptions.RequestException:
