@@ -1,0 +1,54 @@
+/* ── RetroTV Game Generator — CRT terminal aesthetic ──────────────────── */
+
+Screen {
+    background: #000000;
+    color: #00ff41;
+}
+
+MainView {
+    height: 1fr;
+    background: #000000;
+}
+
+StatusBar {
+    height: 1;
+    background: #003300;
+    color: #00ff41;
+    text-style: bold;
+    padding: 0 1;
+    dock: top;
+}
+
+OutputView {
+    height: 1fr;
+    background: #000000;
+    padding: 0 1;
+    scrollbar-color: #003300;
+    scrollbar-color-hover: #00ff41;
+    scrollbar-color-active: #00ff41;
+}
+
+OutputView Label {
+    color: #00cc33;
+}
+
+Input {
+    background: #000000;
+    color: #00ff41;
+    border: tall #003300;
+    height: 3;
+    padding: 0 1;
+}
+
+Input:focus {
+    border: tall #00ff41;
+}
+
+Input > .input--placeholder {
+    color: #005500;
+}
+
+Footer {
+    background: #003300;
+    color: #00ff41;
+}

@@ -1,3 +1,5 @@
-textual
-requests
-pygame
+textual>=8.2,<9
+requests>=2.31,<3
+pygame>=2.5,<3
+pytest>=8.0,<9
+pytest-asyncio>=0.23,<1
