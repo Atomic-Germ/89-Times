@@ -327,10 +327,10 @@ Textual's live-reload mode (`textual run --dev main.py`).
 | # | Issue | Notes |
 |---|-------|-------|
 | 1 | **Blocking HTTP call in thread** | `generate_game()` runs in a `threading.Thread` but uses `requests` (blocking). If the server is very slow the thread stays alive until `timeout`. Switching to `httpx` with `asyncio` would let Textual handle cancellation cleanly. |
-| 2 | **No streaming** | The full script is buffered server-side before being returned. A streaming (`stream=True`) implementation would show tokens arriving in real time, which better suits the retro teletype aesthetic. |
+| 2 | ~~No streaming~~ **Implemented** | `generate_game_streaming()` uses `stream=True` and fires `on_status()` callbacks as each stage is detected. |
 | 3 | **No game saving on first launch** | The library saves scripts after generation. If the subprocess crashes or the user closes the window, the script is still saved. However, there is no way to re-run a game in the same session without `load <name>`. |
 | 4 | **`breakout_80s.py` uses module-level globals** | `paddle`, `ball`, and `bricks` are module-level variables referenced inside methods, making the file harder to test and import safely. Refactoring into a `Game` class would fix this. |
-| 5 | **`_run_script` leaks temp files** | `NamedTemporaryFile(delete=False)` writes scripts to `/tmp` without cleanup. Add a `threading.Thread` that waits for the `Popen` process to exit and then calls `os.unlink`. |
+| 5 | ~~`_run_script` leaks temp files~~ **Fixed** | `game_runner.py` now deletes temp files immediately on crash/clean-exit, and spawns a daemon thread to delete them once a running game process eventually exits. |
 | 6 | **No TOML library < Python 3.11** | `config.py` falls back silently to defaults when `tomllib`/`tomli` is unavailable. Adding `tomli` to `requirements.txt` as a conditional dependency (`; python_version < "3.11"`) would fix this. |
 | 7 | **`timeout` may need tuning per hardware** | The default 120 s timeout works well for mid-range hardware. Very slow machines or large models may need a higher value — set `timeout = 300` in `~/.retrotv/config.toml`. |
 

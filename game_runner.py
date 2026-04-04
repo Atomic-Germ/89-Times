@@ -27,9 +27,11 @@ Outcomes returned by run_with_debug_loop()
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -207,16 +209,34 @@ class GameRunner:
         returncode = proc.poll()
 
         if returncode is None:
-            # Still running — game launched successfully
+            # Still running — game launched successfully.
+            # Schedule cleanup: wait for the process to exit, then delete the file.
+            def _cleanup(p: subprocess.Popen, f: str) -> None:
+                try:
+                    p.wait()
+                finally:
+                    try:
+                        os.unlink(f)
+                    except OSError:
+                        pass
+            threading.Thread(target=_cleanup, args=(proc, path), daemon=True).start()
             return {"crashed": False, "error": "", "returncode": None, "path": path}
 
         if returncode == 0:
-            # Exited cleanly (e.g. a very short demo) — not a crash
+            # Exited cleanly (e.g. a very short demo) — not a crash; delete now.
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
             return {"crashed": False, "error": "", "returncode": 0, "path": path}
 
-        # Non-zero exit within crash_wait — definite crash
+        # Non-zero exit within crash_wait — definite crash; collect stderr then delete.
         _, stderr_bytes = proc.communicate()
         error_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
         return {
             "crashed": True,
             "error": error_text,
