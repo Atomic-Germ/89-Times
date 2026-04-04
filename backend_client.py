@@ -278,6 +278,31 @@ class BackendClient:
         "explanation, no markdown fences."
     )
 
+    @staticmethod
+    def _extract_error_context(script: str, error: str) -> str:
+        """
+        Return the lines around the crashing line, annotated with an arrow.
+
+        Parses the first "line N" reference in the traceback and returns a
+        ±4-line window so the model can see exactly which code is problematic
+        without reading the whole script.
+        """
+        import re as _re
+        m = _re.search(r'line (\d+)', error)
+        if not m:
+            return ""
+        line_num = int(m.group(1))
+        lines = script.splitlines()
+        if line_num < 1 or line_num > len(lines):
+            return ""
+        start = max(0, line_num - 5)
+        end   = min(len(lines), line_num + 4)
+        parts = []
+        for i, line in enumerate(lines[start:end], start=start + 1):
+            arrow = ">>>" if i == line_num else "   "
+            parts.append(f"{arrow} {i:4d}: {line}")
+        return "\n".join(parts)
+
     def fix_game(
         self,
         script: str,
@@ -285,6 +310,7 @@ class BackendClient:
         game_name: str,
         *,
         model: str | None = None,
+        prior_errors: list[str] | None = None,
     ) -> str | None:
         """
         Ask the LLM to fix a crashed Pygame script.
@@ -297,21 +323,45 @@ class BackendClient:
 
         Parameters
         ----------
-        script:     The Python source that crashed.
-        error:      Captured stderr / traceback text.
-        game_name:  Used in the prompt for context.
-        model:      Model override (e.g. the fallback model ID).
+        script:        The Python source that crashed.
+        error:         Captured stderr / traceback text.
+        game_name:     Used in the prompt for context.
+        model:         Model override (e.g. the fallback model ID).
+        prior_errors:  Errors from previous failed fix attempts, oldest first.
+                       Included in the prompt so the model avoids repeating
+                       the same wrong change.
 
         Returns
         -------
         Fixed Python script string, or None on error.
         """
         effective_model = model or self.config.model
-        user_content = (
-            f"The following Pygame game called '{game_name}' crashed:\n\n"
-            f"{error}\n\n"
-            f"Original script:\n\n```python\n{script}\n```"
-        )
+
+        # ── Build user message ──────────────────────────────────────────────────
+        parts: list[str] = []
+        parts.append(f"The Pygame game '{game_name}' crashed:\n\n{error}")
+
+        context = self._extract_error_context(script, error)
+        if context:
+            parts.append(f"\nLines around the crash (>>> marks the failing line):\n{context}")
+
+        if prior_errors:
+            n = len(prior_errors)
+            summary = (
+                f"\nNote: {n} previous fix attempt(s) were applied but the game "
+                "still crashed with the same error.  The prior approach did not "
+                "work — try a different fix strategy (e.g. rename the variable, "
+                "add a missing initialisation, or restructure the logic)."
+            )
+            # Include the key error line from each prior attempt so the model
+            # can see the repeating pattern.
+            for i, pe in enumerate(prior_errors, 1):
+                key = next((l.strip() for l in reversed(pe.splitlines()) if l.strip()), pe.strip())
+                summary += f"\n  Prior attempt {i}: {key}"
+            parts.append(summary)
+
+        parts.append(f"\nFull script:\n\n```python\n{script}\n```")
+        user_content = "\n".join(parts)
         try:
             payload = {
                 "model": effective_model,

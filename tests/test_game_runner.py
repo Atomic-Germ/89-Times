@@ -142,7 +142,7 @@ class TestRunWithDebugLoop:
         runner = self._runner()
         messages: list[str] = []
         with patch.object(runner, "_try_run", return_value=self._ok()):
-            outcome, script = runner.run_with_debug_loop(
+            outcome, script, _ = runner.run_with_debug_loop(
                 "good code", "Tetris", _make_client(), messages.append
             )
         assert outcome == "success"
@@ -155,7 +155,7 @@ class TestRunWithDebugLoop:
         client = _make_client("fixed code")
         results = iter([self._crash(), self._ok()])
         with patch.object(runner, "_try_run", side_effect=results):
-            outcome, script = runner.run_with_debug_loop(
+            outcome, script, _ = runner.run_with_debug_loop(
                 "broken", "Pong", client, messages.append
             )
         assert outcome == "success"
@@ -179,7 +179,7 @@ class TestRunWithDebugLoop:
         runner = self._runner(max_retries=2)
         messages: list[str] = []
         with patch.object(runner, "_try_run", return_value=self._crash()):
-            outcome, _ = runner.run_with_debug_loop(
+            outcome, _, _err = runner.run_with_debug_loop(
                 "broken", "Asteroids", _make_client(), messages.append,
                 fallback_model="gpt-4o",
             )
@@ -191,7 +191,7 @@ class TestRunWithDebugLoop:
         runner = self._runner(max_retries=2)
         messages: list[str] = []
         with patch.object(runner, "_try_run", return_value=self._crash()):
-            outcome, _ = runner.run_with_debug_loop(
+            outcome, _, _err = runner.run_with_debug_loop(
                 "broken", "Asteroids", _make_client(), messages.append,
                 fallback_model=None,
             )
@@ -214,7 +214,7 @@ class TestRunWithDebugLoop:
         runner = self._runner(max_retries=3)
         client = _make_client(fix_returns=None)
         with patch.object(runner, "_try_run", return_value=self._crash()):
-            outcome, _ = runner.run_with_debug_loop(
+            outcome, _, _err = runner.run_with_debug_loop(
                 "broken", "Game", client, lambda _: None
             )
         assert outcome == "no_backend"
@@ -292,3 +292,173 @@ class TestRunWithFallbackModel:
             "broken", "err", "Game", client, lambda _: None, "gpt-4o"
         )
         assert outcome == "no_backend"
+
+
+# --------------------------------------------------------------------------- #
+# last_error propagation
+# --------------------------------------------------------------------------- #
+
+class TestLastErrorPropagation:
+
+    def _runner(self):
+        return GameRunner(max_retries=2, crash_wait=0.0)
+
+    def _crash(self, error="crash msg"):
+        return {"crashed": True, "error": error, "returncode": 1, "path": ""}
+
+    def _ok(self):
+        return {"crashed": False, "error": "", "returncode": None, "path": ""}
+
+    def test_last_error_empty_on_success(self):
+        runner = self._runner()
+        with patch.object(runner, "_try_run", return_value=self._ok()):
+            outcome, _, last_error = runner.run_with_debug_loop(
+                "good", "Game", _make_client(), lambda _: None
+            )
+        assert outcome == "success"
+        assert last_error == ""
+
+    def test_last_error_returned_on_gave_up(self):
+        runner = self._runner()
+        with patch.object(runner, "_try_run", return_value=self._crash("NameError: x")):
+            outcome, _, last_error = runner.run_with_debug_loop(
+                "bad", "Game", _make_client(), lambda _: None
+            )
+        assert outcome == "gave_up"
+        assert "NameError: x" in last_error
+
+    def test_last_error_returned_on_max_retries(self):
+        runner = self._runner()
+        with patch.object(runner, "_try_run", return_value=self._crash("AttributeError")):
+            outcome, _, last_error = runner.run_with_debug_loop(
+                "bad", "Game", _make_client(), lambda _: None, fallback_model="gpt-4o"
+            )
+        assert outcome == "max_retries"
+        assert "AttributeError" in last_error
+
+    def test_last_error_returned_on_no_backend(self):
+        runner = self._runner()
+        with patch.object(runner, "_try_run", return_value=self._crash("TypeError")):
+            outcome, _, last_error = runner.run_with_debug_loop(
+                "bad", "Game", _make_client(fix_returns=None), lambda _: None
+            )
+        assert outcome == "no_backend"
+        assert "TypeError" in last_error
+
+
+# --------------------------------------------------------------------------- #
+# prior_errors forwarding to fix_game
+# --------------------------------------------------------------------------- #
+
+class TestPriorErrorsForwarding:
+
+    def _runner(self):
+        return GameRunner(max_retries=3, crash_wait=0.0)
+
+    def _crash(self, error="err"):
+        return {"crashed": True, "error": error, "returncode": 1, "path": ""}
+
+    def _ok(self):
+        return {"crashed": False, "error": "", "returncode": None, "path": ""}
+
+    def test_no_prior_errors_on_first_fix_attempt(self):
+        """On attempt 1 crash → fix call receives prior_errors=None."""
+        runner = self._runner()
+        client = _make_client("fixed")
+        results = iter([self._crash("err1"), self._ok()])
+        with patch.object(runner, "_try_run", side_effect=results):
+            runner.run_with_debug_loop("x", "G", client, lambda _: None)
+        _, _, kwargs = client.fix_game.call_args[0], client.fix_game.call_args[0], client.fix_game.call_args[1]
+        assert kwargs.get("prior_errors") is None
+
+    def test_prior_errors_accumulate_on_second_fix(self):
+        """On attempt 2 crash → fix call receives the error from attempt 1."""
+        runner = self._runner()
+        client = _make_client("still broken")
+        # crash, fix, crash, fix, crash (max_retries=3, fix called on attempts 1 & 2)
+        calls = [self._crash("err1"), self._crash("err2"), self._crash("err3")]
+        with patch.object(runner, "_try_run", side_effect=calls):
+            runner.run_with_debug_loop("x", "G", client, lambda _: None)
+        # Second fix_game call should have prior_errors containing err1
+        second_call_kwargs = client.fix_game.call_args_list[1][1]
+        assert second_call_kwargs.get("prior_errors") == ["err1"]
+
+    def test_prior_errors_grow_each_attempt(self):
+        """Each successive fix call receives all prior errors."""
+        runner = GameRunner(max_retries=4, crash_wait=0.0)
+        client = _make_client("still broken")
+        crashes = [self._crash(f"err{i}") for i in range(1, 5)]
+        with patch.object(runner, "_try_run", side_effect=crashes):
+            runner.run_with_debug_loop("x", "G", client, lambda _: None)
+        # Third fix call (attempt 3 crash) should see errors from attempts 1 and 2
+        third_call_kwargs = client.fix_game.call_args_list[2][1]
+        assert third_call_kwargs.get("prior_errors") == ["err1", "err2"]
+
+
+# --------------------------------------------------------------------------- #
+# _extract_error_context
+# --------------------------------------------------------------------------- #
+
+class TestExtractErrorContext:
+
+    SCRIPT = "\n".join([f"line{i}" for i in range(1, 21)])  # 20 lines
+
+    def _client(self):
+        from backend_client import BackendClient
+        from config import Config
+        return BackendClient(config=Config())
+
+    def test_marks_crashing_line_with_arrow(self):
+        c = self._client()
+        ctx = c._extract_error_context(self.SCRIPT, "File x.py, line 10, in <module>")
+        assert ">>>" in ctx
+        # The arrow-marked line should contain line10
+        arrow_line = next(l for l in ctx.splitlines() if ">>>" in l)
+        assert "line10" in arrow_line
+
+    def test_shows_surrounding_lines(self):
+        c = self._client()
+        ctx = c._extract_error_context(self.SCRIPT, "line 10")
+        # Should include lines before and after 10
+        assert "line9" in ctx
+        assert "line11" in ctx
+
+    def test_returns_empty_when_no_line_number(self):
+        c = self._client()
+        assert c._extract_error_context(self.SCRIPT, "SyntaxError: bad syntax") == ""
+
+    def test_returns_empty_for_out_of_range_line(self):
+        c = self._client()
+        assert c._extract_error_context(self.SCRIPT, "line 999") == ""
+
+    def test_context_included_in_fix_game_prompt(self):
+        """fix_game must include the line context in the user message."""
+        from unittest.mock import patch, MagicMock
+        import json
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"choices": [{"message": {"content": "fixed"}}]}
+        script = "\n".join([f"line{i}" for i in range(1, 21)])
+        error  = 'File "x.py", line 10, in <module>\nNameError: x'
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            self._client().fix_game(script, error, "Game")
+        payload  = mock_post.call_args[1]["json"]
+        user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+        assert ">>>" in user_msg          # arrow marker present
+        assert "line10" in user_msg       # crashing line shown
+
+    def test_prior_errors_included_in_fix_game_prompt(self):
+        """Prior errors must appear in the user message."""
+        from unittest.mock import patch, MagicMock
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"choices": [{"message": {"content": "fixed"}}]}
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            self._client().fix_game(
+                "import pygame", "NameError: x", "Game",
+                prior_errors=["NameError: x on attempt 1"]
+            )
+        payload  = mock_post.call_args[1]["json"]
+        user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+        assert "previous fix attempt" in user_msg.lower()
+        assert "NameError: x on attempt 1" in user_msg

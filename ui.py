@@ -212,7 +212,7 @@ class MainView(Vertical):
         )
         fallback = cfg.fallback_model.strip() or None
 
-        outcome, final_script = runner.run_with_debug_loop(
+        outcome, final_script, last_error = runner.run_with_debug_loop(
             script=script,
             game_name=game_name,
             backend_client=client,
@@ -226,7 +226,7 @@ class MainView(Vertical):
             )
         elif outcome == "max_retries":
             self.app.call_from_thread(
-                self._set_pending_fallback, final_script, game_name, ""
+                self._set_pending_fallback, final_script, game_name, last_error
             )
             self.app.call_from_thread(
                 self.update_status, "◼ AWAITING DECISION"
@@ -271,7 +271,7 @@ class MainView(Vertical):
         )
         fallback = cfg.fallback_model.strip() or None
 
-        outcome, final_script = runner.run_with_debug_loop(
+        outcome, final_script, last_error = runner.run_with_debug_loop(
             script=script,
             game_name=game_name,
             backend_client=client,
@@ -286,7 +286,7 @@ class MainView(Vertical):
         elif outcome == "max_retries":
             # Store state — next user input will be their decision
             self.app.call_from_thread(
-                self._set_pending_fallback, final_script, game_name, ""
+                self._set_pending_fallback, final_script, game_name, last_error
             )
             self.app.call_from_thread(
                 self.update_status, "◼ AWAITING DECISION"

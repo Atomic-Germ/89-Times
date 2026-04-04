@@ -71,7 +71,7 @@ class GameRunner:
         status_cb: Callable[[str], None],
         *,
         fallback_model: Optional[str] = None,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str]:
         """
         Launch *script*, retrying with LLM fixes on crash.
 
@@ -85,10 +85,14 @@ class GameRunner:
 
         Returns
         -------
-        (outcome, final_script)
+        (outcome, final_script, last_error)
+
+        outcome is one of: "success", "max_retries", "gave_up", "no_backend".
+        last_error is the stderr from the most recent crash (empty string on success).
         """
         current_script = script
         last_error = ""
+        prior_errors: list[str] = []  # errors from all preceding attempts
 
         for attempt in range(1, self.max_retries + 1):
             attempt_label = "first run" if attempt == 1 else f"attempt {attempt}/{self.max_retries}"
@@ -98,7 +102,7 @@ class GameRunner:
 
             if not result["crashed"]:
                 status_cb(f"✅ {game_name} is running!")
-                return "success", current_script
+                return "success", current_script, ""
 
             # ── Crashed ─────────────────────────────────────────────────── #
             last_error = result["error"]
@@ -113,11 +117,13 @@ class GameRunner:
             if attempt < self.max_retries:
                 status_cb("🔧 Sending crash report to LLM for a fix…")
                 fixed = backend_client.fix_game(
-                    current_script, last_error, game_name
+                    current_script, last_error, game_name,
+                    prior_errors=list(prior_errors) if prior_errors else None,
                 )
                 if fixed is None:
                     status_cb("❌ Backend returned no fix. Stopping.")
-                    return "no_backend", current_script
+                    return "no_backend", current_script, last_error
+                prior_errors.append(last_error)  # record before moving on
                 current_script = fixed
                 status_cb("📦 Fix received — relaunching…")
 
@@ -129,16 +135,16 @@ class GameRunner:
                         f"   Type  fallback  to retry once with a smarter model ({fallback_model}),\n"
                         "    or   give up   to stop."
                     )
-                    return "max_retries", current_script
+                    return "max_retries", current_script, last_error
                 else:
                     status_cb(
                         f"❌ Still crashing after {self.max_retries} attempt(s).\n"
                         "   No fallback model configured in ~/.retrotv/config.toml.\n"
                         "   Type a new command, or add  fallback_model = \"<id>\"  to config."
                     )
-                    return "gave_up", current_script
+                    return "gave_up", current_script, last_error
 
-        return "gave_up", current_script  # unreachable; satisfies type checker
+        return "gave_up", current_script, last_error  # unreachable; satisfies type checker
 
     def run_with_fallback_model(
         self,
