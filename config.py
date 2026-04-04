@@ -30,6 +30,7 @@ class Config:
     temperature: float = 0.7
     max_tokens:  int   = 8192
     max_retries: int   = 3    # debug-loop retry count before offering fallback
+    crash_wait:  float = 4.0  # seconds to wait before declaring a game "running"
     fallback_model: str = "introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit" # smarter model for the final retry (e.g. "gpt-4o")
 
 # ------------------------------------------------------------------ #
@@ -58,6 +59,7 @@ timeout        = 1200
 temperature    = 0.7
 max_tokens     = 8192
 max_retries    = 3
+crash_wait     = 4.0   # increase on slow hardware, decrease for faster feedback
 # fallback_model = "gpt-4o"   # uncomment + set to enable smarter-model fallback
 """
 
@@ -90,6 +92,7 @@ def load_config() -> Config:
             temperature=float(data.get("temperature", Config.temperature)),
             max_tokens=int(data.get("max_tokens",     Config.max_tokens)),
             max_retries=int(data.get("max_retries",   Config.max_retries)),
+            crash_wait=float(data.get("crash_wait",    Config.crash_wait)),
             fallback_model=str(data.get("fallback_model", Config.fallback_model)),
         )
     except Exception:
@@ -106,6 +109,7 @@ def save_config(config: Config) -> None:
         f"temperature    = {config.temperature}\n",
         f"max_tokens     = {config.max_tokens}\n",
         f"max_retries    = {config.max_retries}\n",
+        f"crash_wait     = {config.crash_wait}\n",
         f'fallback_model = "{config.fallback_model}"\n',
     ]
     _config_path().write_text("".join(lines), encoding="utf-8")

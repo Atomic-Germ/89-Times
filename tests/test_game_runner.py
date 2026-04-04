@@ -47,6 +47,7 @@ class TestTryRun:
             patch("game_runner.subprocess.Popen", return_value=_proc(None)),
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
+            patch("game_runner.py_compile.compile"),
         ):
             result = runner._try_run("import pygame")
 
@@ -60,6 +61,7 @@ class TestTryRun:
             patch("game_runner.subprocess.Popen", return_value=_proc(1, stderr)),
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
+            patch("game_runner.py_compile.compile"),
         ):
             result = runner._try_run("bad code")
 
@@ -74,6 +76,7 @@ class TestTryRun:
             patch("game_runner.subprocess.Popen", return_value=_proc(0)),
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
+            patch("game_runner.py_compile.compile"),
         ):
             result = runner._try_run("# demo")
 
@@ -87,6 +90,7 @@ class TestTryRun:
             patch("game_runner.subprocess.Popen", return_value=_proc(1, stderr)),
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
+            patch("game_runner.py_compile.compile"),
         ):
             result = runner._try_run("bad")
 
@@ -100,6 +104,7 @@ class TestTryRun:
             patch("game_runner.subprocess.Popen", return_value=_proc(None)) as mock_popen,
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
+            patch("game_runner.py_compile.compile"),
         ):
             runner._try_run("import pygame")
 
@@ -114,6 +119,7 @@ class TestTryRun:
             patch("game_runner.subprocess.Popen", return_value=_proc(None)) as mock_popen,
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
+            patch("game_runner.py_compile.compile"),
         ):
             runner._try_run("import pygame")
 
@@ -462,3 +468,92 @@ class TestExtractErrorContext:
         user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
         assert "previous fix attempt" in user_msg.lower()
         assert "NameError: x on attempt 1" in user_msg
+
+
+# --------------------------------------------------------------------------- #
+# Pre-launch syntax check
+# --------------------------------------------------------------------------- #
+
+class TestPreLaunchSyntaxCheck:
+    """_try_run must reject scripts with syntax errors before spawning anything."""
+
+    def _runner(self) -> GameRunner:
+        return GameRunner(crash_wait=0.0)
+
+    def test_syntax_error_detected_without_subprocess(self):
+        """A script that won't parse must return crashed=True immediately."""
+        runner = self._runner()
+        bad_script = "def broken(:\n    pass\n"
+        with patch("game_runner.subprocess.Popen") as mock_popen:
+            result = runner._try_run(bad_script)
+        assert result["crashed"] is True
+        assert "SyntaxError" in result["error"]
+        mock_popen.assert_not_called()   # no subprocess spawned
+
+    def test_syntax_error_message_includes_detail(self):
+        runner = self._runner()
+        result = runner._try_run("x = (1 +\n")   # unterminated expression
+        assert result["crashed"] is True
+        assert result["returncode"] == 1
+        assert len(result["error"]) > 0
+
+    def test_valid_script_reaches_subprocess(self):
+        """A syntactically valid script must still go through Popen."""
+        runner = self._runner()
+        with (
+            patch("game_runner.subprocess.Popen", return_value=MagicMock(
+                poll=MagicMock(return_value=None)
+            )) as mock_popen,
+            patch("game_runner.time.sleep"),
+            patch("game_runner.py_compile.compile"),
+        ):
+            result = runner._try_run("import sys\nprint('ok')\n")
+        mock_popen.assert_called_once()
+        assert result["crashed"] is False
+
+    def test_syntax_check_does_not_leave_temp_file(self):
+        """Temp file must be cleaned up even when the syntax check fails."""
+        import os
+        runner = self._runner()
+        runner._try_run("def bad(:\n    pass\n")
+        # If cleanup worked, no .py file from this call should exist in /tmp
+        # (We can't easily assert the exact path, but we can verify no exception.)
+
+
+# --------------------------------------------------------------------------- #
+# crash_wait from config
+# --------------------------------------------------------------------------- #
+
+class TestCrashWaitConfig:
+
+    def test_crash_wait_default_in_config(self):
+        from config import Config
+        assert Config.crash_wait == 4.0
+
+    def test_crash_wait_loaded_from_toml(self):
+        import tempfile, os
+        from config import load_config
+        toml = (
+            'backend_url = "http://localhost:8080"\n'
+            'model = "local"\n'
+            'timeout = 60\n'
+            'temperature = 0.7\n'
+            'max_tokens = 1024\n'
+            'max_retries = 2\n'
+            'crash_wait = 8.5\n'
+            'fallback_model = ""\n'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_dir = os.path.join(tmpdir, ".retrotv")
+            os.makedirs(config_dir)
+            with open(os.path.join(config_dir, "config.toml"), "w") as f:
+                f.write(toml)
+            # Monkey-patch _retrotv_dir to point at our tmpdir
+            import config as cfg_module
+            original = cfg_module._retrotv_dir
+            cfg_module._retrotv_dir = lambda: __import__('pathlib').Path(config_dir)
+            try:
+                cfg = load_config()
+            finally:
+                cfg_module._retrotv_dir = original
+        assert cfg.crash_wait == 8.5

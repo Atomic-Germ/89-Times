@@ -28,6 +28,7 @@ Outcomes returned by run_with_debug_loop()
 from __future__ import annotations
 
 import os
+import py_compile
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,23 @@ class GameRunner:
             path       (str)        Path of the temp .py file.
         """
         path = self._write_temp(script)
+
+        # Quick syntax check before spawning the subprocess.
+        # Catches SyntaxErrors introduced by bad model patches instantly —
+        # no need to waste crash_wait seconds on a file that won't even parse.
+        try:
+            py_compile.compile(path, doraise=True)
+        except py_compile.PyCompileError as exc:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return {
+                "crashed":    True,
+                "error":      f"SyntaxError (caught before launch):\n{exc}",
+                "returncode": 1,
+                "path":       path,
+            }
 
         proc = subprocess.Popen(
             [sys.executable, path],

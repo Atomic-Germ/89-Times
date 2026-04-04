@@ -208,7 +208,7 @@ class MainView(Vertical):
         client = BackendClient()
         runner = GameRunner(
             max_retries=cfg.max_retries,
-            crash_wait=4.0,
+            crash_wait=cfg.crash_wait,
         )
         fallback = cfg.fallback_model.strip() or None
 
@@ -267,7 +267,7 @@ class MainView(Vertical):
         cfg = load_config()
         runner = GameRunner(
             max_retries=cfg.max_retries,
-            crash_wait=4.0,
+            crash_wait=cfg.crash_wait,
         )
         fallback = cfg.fallback_model.strip() or None
 
