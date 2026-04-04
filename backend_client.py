@@ -67,6 +67,96 @@ def detect_stage(line: str) -> Optional[str]:
     return None
 
 
+
+# --------------------------------------------------------------------------- #
+# Fix-phase stage detector
+# --------------------------------------------------------------------------- #
+
+class FixStageDetector:
+    """
+    Stateful stage detector for streaming fix responses.
+
+    Tracks whether the model is reasoning, locating code to replace,
+    writing the replacement, or producing a full-script rewrite — and
+    emits a short status label only when the stage changes.
+
+    Stage labels
+    ------------
+    THINKING          Model is in a reasoning / chain-of-thought block.
+    ANALYZING CODE    Reasoning block just closed; model is deciding the fix.
+    LOCATING CODE     Inside a <<<SEARCH>>> block.
+    WRITING FIX       Inside a <<<REPLACE>>> block.
+    PATCH COMPLETE    <<<END>>> marker seen; patch block closed.
+    WRITING REWRITE   Model chose a full-script rewrite (code fence or raw code).
+    Plus any label from detect_stage() during full-rewrite code lines.
+    """
+
+    def __init__(self) -> None:
+        self._in_think   = False
+        self._in_search  = False
+        self._in_replace = False
+        self._last_stage: Optional[str] = None
+
+    def feed_reasoning(self, chunk: str) -> Optional[str]:
+        """
+        Called with a *reasoning_content* delta (Qwen3, DeepSeek-R1, etc.).
+        Any non-empty chunk means the model is actively thinking.
+        """
+        if chunk.strip():
+            return self._emit("THINKING")
+        return None
+
+    def feed_line(self, line: str) -> Optional[str]:
+        """Called with each complete newline-terminated line from the content stream."""
+        s = line.strip()
+
+        # ── Inline <think> tags (some models embed reasoning in content) ──────────────
+        if "<think>" in s or "<thinking>" in s:
+            self._in_think = True
+            return self._emit("THINKING")
+        if "</think>" in s or "</thinking>" in s:
+            self._in_think = False
+            return self._emit("ANALYZING CODE")
+        if self._in_think:
+            return None   # suppress updates while inside a think block
+
+        # ── SEARCH / REPLACE / END markers ─────────────────────────────────
+        if "<<<SEARCH>>>" in s:
+            self._in_search  = True
+            self._in_replace = False
+            return self._emit("LOCATING CODE")
+        if "<<<REPLACE>>>" in s:
+            self._in_search  = False
+            self._in_replace = True
+            return self._emit("WRITING FIX")
+        if "<<<END>>>" in s:
+            self._in_replace = False
+            return self._emit("PATCH COMPLETE")
+
+        # Inside a patch block: suppress code-level stage updates
+        if self._in_search or self._in_replace:
+            return None
+
+        # ── Full-rewrite path ───────────────────────────────────────────
+        if s.startswith("```"):
+            return self._emit("WRITING REWRITE")
+
+        # Delegate to the generation-phase detector for recognisable code lines
+        code_stage = detect_stage(line)
+        if code_stage:
+            return self._emit(code_stage)
+
+        return None
+
+    # ------------------------------------------------------------------ #
+
+    def _emit(self, stage: str) -> Optional[str]:
+        if stage != self._last_stage:
+            self._last_stage = stage
+            return stage
+        return None
+
+
 class BackendClient:
     """
     Client for the local OpenAI-compatible LLM server (llama.cpp, mlx-lm, etc.).
@@ -311,9 +401,14 @@ class BackendClient:
         *,
         model: str | None = None,
         prior_errors: list[str] | None = None,
+        on_status: Optional[Callable[[str], None]] = None,
     ) -> str | None:
         """
-        Ask the LLM to fix a crashed Pygame script.
+        Ask the LLM to fix a crashed Pygame script (streaming).
+
+        The response is streamed so *on_status* is called with live labels.
+        SEARCH/REPLACE blocks are applied if they match; otherwise the full
+        response is used as a complete-script rewrite.
 
         The model is first prompted for surgical SEARCH/REPLACE blocks.  If the
         response contains valid blocks that apply cleanly, only the patched
@@ -364,39 +459,82 @@ class BackendClient:
         user_content = "\n".join(parts)
         try:
             payload = {
-                "model": effective_model,
+                "model":       effective_model,
                 "messages": [
                     {"role": "system", "content": self._FIX_SYSTEM},
                     {"role": "user",   "content": user_content},
                 ],
                 "temperature": self.config.temperature,
                 "max_tokens":  self.config.max_tokens,
+                "stream":      True,
             }
-            response = requests.post(
+
+            with requests.post(
                 f"{self.config.backend_url}/v1/chat/completions",
                 json=payload,
                 timeout=self.config.timeout,
-            )
-            if response.status_code != 200:
-                print(f"Fix request error: {response.status_code} - {response.text}")
-                return None
+                stream=True,
+            ) as response:
+                if response.status_code != 200:
+                    print(f"Fix request error: {response.status_code} - {response.text}")
+                    return None
 
-            raw = response.json()["choices"][0]["message"]["content"]
+                full_content = ""
+                line_buf     = ""
+                detector     = FixStageDetector()
 
-            # ── Try surgical patch first ──────────────────────────────────────
-            if has_patches(raw):
-                patches = parse_patches(raw)
-                patched = apply_patches(script, patches)
-                if patched is not None:
-                    return patched
-                # Blocks found but didn't apply — log and fall through
-                print(
-                    f"[fix_game] {len(patches)} patch block(s) found but "
-                    "failed to apply; falling back to full-script rewrite."
-                )
+                for raw_line in response.iter_lines():
+                    if not raw_line:
+                        continue
+                    decoded = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+                    if not decoded.startswith("data: "):
+                        continue
+                    data_str = decoded[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                        delta = chunk["choices"][0]["delta"]
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
 
-            # ── Fall back: treat response as a full script rewrite ────────────
-            return self._strip_code_fence(raw)
+                    # reasoning_content (Qwen3, DeepSeek-R1, etc.)
+                    reasoning = delta.get("reasoning_content", "")
+                    if reasoning and on_status:
+                        stage = detector.feed_reasoning(reasoning)
+                        if stage:
+                            on_status(stage)
+
+                    content_delta = delta.get("content", "")
+                    if not content_delta:
+                        continue
+
+                    full_content += content_delta
+                    line_buf     += content_delta
+
+                    while "\n" in line_buf:
+                        complete, line_buf = line_buf.split("\n", 1)
+                        if on_status:
+                            stage = detector.feed_line(complete)
+                            if stage:
+                                on_status(stage)
+
+                if not full_content:
+                    return None
+
+                # ── Try surgical patch first ────────────────────────────────────────────
+                if has_patches(full_content):
+                    patches = parse_patches(full_content)
+                    patched = apply_patches(script, patches)
+                    if patched is not None:
+                        return patched
+                    print(
+                        f"[fix_game] {len(patches)} patch block(s) found but "
+                        "failed to apply; falling back to full-script rewrite."
+                    )
+
+                # ── Fall back: full-script rewrite ──────────────────────────────────────────────
+                return self._strip_code_fence(full_content)
 
         except requests.exceptions.RequestException as e:
             print(f"Fix request failed: {e}")

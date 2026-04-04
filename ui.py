@@ -212,12 +212,19 @@ class MainView(Vertical):
         )
         fallback = cfg.fallback_model.strip() or None
 
+        def on_fix_status_load(stage: str) -> None:
+            self.app.call_from_thread(
+                self.update_status,
+                f"◼ FIXING: {game_name} — {stage}…",
+            )
+
         outcome, final_script, last_error = runner.run_with_debug_loop(
             script=script,
             game_name=game_name,
             backend_client=client,
             status_cb=self._emit,
             fallback_model=fallback,
+            on_fix_status=on_fix_status_load,
         )
 
         if outcome == "success":
@@ -244,6 +251,12 @@ class MainView(Vertical):
             self.app.call_from_thread(
                 self.update_status,
                 f"◼ GENERATING: {game_name} — {stage}…",
+            )
+
+        def on_fix_status(stage: str) -> None:
+            self.app.call_from_thread(
+                self.update_status,
+                f"◼ FIXING: {game_name} — {stage}…",
             )
 
         script = client.generate_game_streaming(
@@ -277,6 +290,7 @@ class MainView(Vertical):
             backend_client=client,
             status_cb=self._emit,
             fallback_model=fallback,
+            on_fix_status=on_fix_status,
         )
 
         if outcome == "success":
@@ -347,6 +361,12 @@ class MainView(Vertical):
         """Final fallback attempt — runs in a background thread."""
         client = BackendClient()
         runner = GameRunner()
+        def on_fix_status_fb(stage: str) -> None:
+            self.app.call_from_thread(
+                self.update_status,
+                f"◼ FALLBACK FIX: {game_name} — {stage}…",
+            )
+
         outcome, final_script = runner.run_with_fallback_model(
             script=script,
             last_error=last_error,
@@ -354,6 +374,7 @@ class MainView(Vertical):
             backend_client=client,
             status_cb=self._emit,
             fallback_model=fallback_model,
+            on_fix_status=on_fix_status_fb,
         )
         status = f"◼ RUNNING: {game_name}" if outcome == "success" else "◼ SYSTEM: READY"
         self.app.call_from_thread(self.update_status, status)

@@ -74,6 +74,7 @@ class GameRunner:
         status_cb: Callable[[str], None],
         *,
         fallback_model: Optional[str] = None,
+        on_fix_status: Optional[Callable[[str], None]] = None,
     ) -> tuple[str, str, str]:
         """
         Launch *script*, retrying with LLM fixes on crash.
@@ -122,6 +123,7 @@ class GameRunner:
                 fixed = backend_client.fix_game(
                     current_script, last_error, game_name,
                     prior_errors=list(prior_errors) if prior_errors else None,
+                    on_status=on_fix_status,
                 )
                 if fixed is None:
                     status_cb("❌ Backend returned no fix. Stopping.")
@@ -157,6 +159,7 @@ class GameRunner:
         backend_client: "BackendClient",
         status_cb: Callable[[str], None],
         fallback_model: str,
+        on_fix_status: Optional[Callable[[str], None]] = None,
     ) -> tuple[str, str]:
         """
         One final fix attempt using *fallback_model*, then launch.
@@ -165,7 +168,8 @@ class GameRunner:
         """
         status_cb(f"🧠 Requesting fix from fallback model ({fallback_model})…")
         fixed = backend_client.fix_game(
-            script, last_error, game_name, model=fallback_model
+            script, last_error, game_name, model=fallback_model,
+            on_status=on_fix_status,
         )
         if fixed is None:
             status_cb("❌ Fallback model returned no fix. Giving up.")

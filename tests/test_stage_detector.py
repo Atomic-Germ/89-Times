@@ -238,3 +238,170 @@ class TestGenerateGameStreaming:
         assert result is not None
         assert "import pygame" in result
         assert "INITIALIZING" in statuses
+
+
+# --------------------------------------------------------------------------- #
+# FixStageDetector
+# --------------------------------------------------------------------------- #
+
+from backend_client import FixStageDetector
+
+
+class TestFixStageDetector:
+
+    def _det(self):
+        return FixStageDetector()
+
+    # ── reasoning_content ────────────────────────────────────────────────────
+
+    def test_reasoning_content_emits_thinking(self):
+        d = self._det()
+        assert d.feed_reasoning("let me think") == "THINKING"
+
+    def test_empty_reasoning_content_suppressed(self):
+        d = self._det()
+        assert d.feed_reasoning("") is None
+        assert d.feed_reasoning("   ") is None
+
+    def test_thinking_not_repeated(self):
+        d = self._det()
+        d.feed_reasoning("step 1")
+        assert d.feed_reasoning("step 2") is None  # same stage
+
+    # ── <think> tags in content ──────────────────────────────────────────────
+
+    def test_think_open_tag_emits_thinking(self):
+        d = self._det()
+        assert d.feed_line("<think>") == "THINKING"
+
+    def test_think_close_tag_emits_analyzing(self):
+        d = self._det()
+        d.feed_line("<think>")
+        assert d.feed_line("</think>") == "ANALYZING CODE"
+
+    def test_lines_inside_think_block_suppressed(self):
+        d = self._det()
+        d.feed_line("<think>")
+        assert d.feed_line("import pygame") is None   # suppressed during think
+
+    def test_code_visible_after_think_block_closes(self):
+        d = self._det()
+        d.feed_line("<think>")
+        d.feed_line("some reasoning")
+        d.feed_line("</think>")
+        # After think, code lines should work normally
+        assert d.feed_line("import pygame") == "INITIALIZING"
+
+    # ── SEARCH / REPLACE / END markers ───────────────────────────────────────
+
+    def test_search_marker_emits_locating(self):
+        d = self._det()
+        assert d.feed_line("<<<SEARCH>>>") == "LOCATING CODE"
+
+    def test_replace_marker_emits_writing_fix(self):
+        d = self._det()
+        d.feed_line("<<<SEARCH>>>")
+        assert d.feed_line("<<<REPLACE>>>") == "WRITING FIX"
+
+    def test_end_marker_emits_patch_complete(self):
+        d = self._det()
+        d.feed_line("<<<SEARCH>>>")
+        d.feed_line("<<<REPLACE>>>")
+        assert d.feed_line("<<<END>>>") == "PATCH COMPLETE"
+
+    def test_code_inside_search_block_suppressed(self):
+        d = self._det()
+        d.feed_line("<<<SEARCH>>>")
+        assert d.feed_line("import pygame") is None
+
+    def test_code_inside_replace_block_suppressed(self):
+        d = self._det()
+        d.feed_line("<<<SEARCH>>>")
+        d.feed_line("<<<REPLACE>>>")
+        assert d.feed_line("class Paddle:") is None
+
+    def test_code_after_end_marker_detected(self):
+        d = self._det()
+        d.feed_line("<<<SEARCH>>>")
+        d.feed_line("<<<REPLACE>>>")
+        d.feed_line("<<<END>>>")
+        # After patch complete, a second patch's SEARCH should be detected
+        assert d.feed_line("<<<SEARCH>>>") == "LOCATING CODE"
+
+    # ── Full-rewrite path ─────────────────────────────────────────────────────
+
+    def test_code_fence_emits_writing_rewrite(self):
+        d = self._det()
+        assert d.feed_line("```python") == "WRITING REWRITE"
+        # Closing fence is the same stage — deduplicated
+        assert d.feed_line("```") is None
+
+    def test_code_stage_detected_during_rewrite(self):
+        d = self._det()
+        # After code fence, individual code lines trigger detect_stage
+        d.feed_line("```python")   # WRITING REWRITE
+        assert d.feed_line("import pygame") == "INITIALIZING"
+
+    # ── Deduplication ─────────────────────────────────────────────────────────
+
+    def test_same_stage_not_repeated(self):
+        d = self._det()
+        assert d.feed_line("<<<SEARCH>>>") == "LOCATING CODE"
+        # A second SEARCH block after END — same stage fires again
+        d.feed_line("<<<REPLACE>>>")
+        d.feed_line("<<<END>>>")
+        assert d.feed_line("<<<SEARCH>>>") == "LOCATING CODE"  # new block → fires
+
+    # ── fix_game on_status integration ───────────────────────────────────────
+
+    def test_fix_game_calls_on_status_for_thinking(self):
+        """on_status must fire when reasoning_content is present."""
+        import json
+        from unittest.mock import MagicMock, patch
+
+        def _sse_reasoning(chunk):
+            payload = {"choices": [{"delta": {"reasoning_content": chunk, "content": ""}}]}
+            return f"data: {json.dumps(payload)}".encode()
+
+        resp = MagicMock()
+        resp.__enter__ = MagicMock(return_value=resp)
+        resp.__exit__  = MagicMock(return_value=False)
+        resp.status_code = 200
+        resp.iter_lines  = MagicMock(return_value=iter([
+            _sse_reasoning("let me think about this"),
+            b"data: [DONE]",
+        ]))
+
+        statuses = []
+        with patch("requests.post", return_value=resp):
+            BackendClient(config=__import__('config').Config()).fix_game(
+                "import pygame", "error", "Test", on_status=statuses.append
+            )
+        assert "THINKING" in statuses
+
+    def test_fix_game_calls_on_status_for_patch_markers(self):
+        """on_status must fire for SEARCH/REPLACE/END markers."""
+        import json
+        from unittest.mock import MagicMock, patch
+
+        def _sse(content):
+            payload = {"choices": [{"delta": {"content": content}}]}
+            return f"data: {json.dumps(payload)}".encode()
+
+        resp = MagicMock()
+        resp.__enter__ = MagicMock(return_value=resp)
+        resp.__exit__  = MagicMock(return_value=False)
+        resp.status_code = 200
+        resp.iter_lines  = MagicMock(return_value=iter([
+            _sse("<<<SEARCH>>>\nold line\n<<<REPLACE>>>\nnew line\n<<<END>>>\n"),
+            b"data: [DONE]",
+        ]))
+
+        statuses = []
+        with patch("requests.post", return_value=resp):
+            BackendClient(config=__import__('config').Config()).fix_game(
+                "old line", "error", "Test", on_status=statuses.append
+            )
+        assert "LOCATING CODE" in statuses
+        assert "WRITING FIX"   in statuses
+        assert "PATCH COMPLETE" in statuses

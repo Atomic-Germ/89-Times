@@ -7,9 +7,25 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import json
 import pytest
+from unittest.mock import MagicMock
 
-from patcher import apply_patches, has_patches, parse_patches, _normalise
+from patcher import _normalise, apply_patches, has_patches, parse_patches
+
+
+def _streaming_fix_response(body: str, status: int = 200) -> MagicMock:
+    """Return a mock streaming requests.Response for fix_game()."""
+    resp = MagicMock()
+    resp.__enter__ = MagicMock(return_value=resp)
+    resp.__exit__  = MagicMock(return_value=False)
+    resp.status_code = status
+    resp.text = body
+    # Emit the whole body as a single SSE chunk, then DONE
+    payload = {"choices": [{"delta": {"content": body}}]}
+    sse_line = f"data: {json.dumps(payload)}".encode()
+    resp.iter_lines = MagicMock(return_value=iter([sse_line, b"data: [DONE]"]))
+    return resp
 
 
 # --------------------------------------------------------------------------- #
@@ -201,7 +217,7 @@ class TestFixGamePatchIntegration:
         return BackendClient(config=Config())
 
     def test_patch_applied_when_blocks_present(self):
-        with patch("requests.post", return_value=_mock_fix_response(PATCH_RESPONSE)):
+        with patch("requests.post", return_value=_streaming_fix_response(PATCH_RESPONSE)):
             result = self._client().fix_game(BROKEN_SCRIPT, "NameError: Ture", "Test")
         assert result is not None
         assert "running = True" in result
@@ -209,7 +225,7 @@ class TestFixGamePatchIntegration:
 
     def test_original_code_preserved_outside_patch(self):
         """Lines not mentioned in SEARCH/REPLACE must be unchanged."""
-        with patch("requests.post", return_value=_mock_fix_response(PATCH_RESPONSE)):
+        with patch("requests.post", return_value=_streaming_fix_response(PATCH_RESPONSE)):
             result = self._client().fix_game(BROKEN_SCRIPT, "NameError: Ture", "Test")
         assert "pygame.init()" in result
         assert "pygame.display.flip()" in result
@@ -226,7 +242,7 @@ class TestFixGamePatchIntegration:
         full_script = "import pygame\nrunning = True\npygame.quit()\n"
         # Model's response is a bad patch followed by nothing useful —
         # fallback strips code fence and returns the raw text
-        with patch("requests.post", return_value=_mock_fix_response(bad_patch)):
+        with patch("requests.post", return_value=_streaming_fix_response(bad_patch)):
             result = self._client().fix_game(BROKEN_SCRIPT, "error", "Test")
         # Result is the raw patch text (not None), because fallback kicks in
         assert result is not None
@@ -234,7 +250,7 @@ class TestFixGamePatchIntegration:
     def test_falls_back_to_full_rewrite_when_no_blocks(self):
         """No SEARCH markers → treat whole response as a full script."""
         full_rewrite = "import pygame\nrunning = True\npygame.quit()\n"
-        with patch("requests.post", return_value=_mock_fix_response(full_rewrite)):
+        with patch("requests.post", return_value=_streaming_fix_response(full_rewrite)):
             result = self._client().fix_game(BROKEN_SCRIPT, "error", "Test")
         # _strip_code_fence may strip a trailing newline — check content not exact equality
         assert result is not None
@@ -243,7 +259,7 @@ class TestFixGamePatchIntegration:
         assert "pygame.quit()" in result
 
     def test_returns_none_on_non_200(self):
-        with patch("requests.post", return_value=_mock_fix_response("", status=500)):
+        with patch("requests.post", return_value=_streaming_fix_response("", status=500)):
             result = self._client().fix_game(BROKEN_SCRIPT, "error", "Test")
         assert result is None
 
@@ -266,7 +282,7 @@ class TestFixGamePatchIntegration:
             "clock.tick(30)\n"
             "<<<END>>>"
         )
-        with patch("requests.post", return_value=_mock_fix_response(multi_patch)):
+        with patch("requests.post", return_value=_streaming_fix_response(multi_patch)):
             result = self._client().fix_game(BROKEN_SCRIPT, "error", "Test")
         assert result is not None
         assert "running = True" in result
@@ -275,7 +291,7 @@ class TestFixGamePatchIntegration:
 
     def test_fix_system_prompt_mentions_search_replace(self):
         """The system prompt must explain the SEARCH/REPLACE format."""
-        with patch("requests.post", return_value=_mock_fix_response("x")) as mock_post:
+        with patch("requests.post", return_value=_streaming_fix_response("x")) as mock_post:
             self._client().fix_game("script", "error", "Game")
         payload = mock_post.call_args[1]["json"]
         system_msg = next(m["content"] for m in payload["messages"] if m["role"] == "system")
