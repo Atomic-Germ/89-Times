@@ -523,19 +523,19 @@ class MainView(Vertical):
             error_tail = []
             
             for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                    
-                error_tail.append(line)
-                if len(error_tail) > 15:
-                    error_tail.pop(0)
-                    
-                # Handle potential \r carriage returns from tqdm or mlx_lm
-                for subline in line.split('\r'):
+                # Some logs from mlx or tqdm come separated by \r, let's clean it up
+                for subline in line.replace("\r", "\n").split("\n"):
                     subline = subline.strip()
                     if not subline:
                         continue
+                    
+                    # Store lines for error reporting
+                    error_tail.append(subline)
+                    if len(error_tail) > 15:
+                        error_tail.pop(0)
+                        
+                    # Also write EVERY LINE from MLX to the console output so you can see it!
+                    self.app.call_from_thread(self._emit, f"> {subline}")
                         
                     # Look for "Iter X:"
                     match = re.search(r'Iter\s+(\d+):', subline)
@@ -554,9 +554,9 @@ class MainView(Vertical):
                             f"◼ TRAINING: {current_iter}/{total_iters}{loss_str}"
                         )
                     
-                    # Print important milestones to the terminal log
+                    # Print important milestones to the terminal log (keep this just in case)
                     elif "Saved adapter" in subline or "Trainable parameters" in subline:
-                        self.app.call_from_thread(self._emit, f"> {subline}")
+                        pass # handled by the raw emit above
             
             proc.wait()
             
