@@ -511,24 +511,39 @@ class MainView(Vertical):
         
         try:
             # Use Popen to stream output line-by-line
+            # Crucially, on macOS + MLX, Popen needs a copy of the parent env
+            # plus explicitly disabling metal async compilation if we hit abort() traps
+            env = os.environ.copy()
+            # MLX has memory/compiler quirks when run inside a background thread subprocess
+            # This environment variable forces synchronous execution
+            env["MLX_METAL_JIT_CACHE"] = "1" 
+            
             proc = subprocess.Popen(
                 cmd, 
                 cwd=train_dir, 
                 stdout=subprocess.PIPE, 
                 stderr=subprocess.STDOUT, 
                 text=True,
-                bufsize=1
+                bufsize=1,
+                env=env
             )
             
             error_tail = []
             
             for line in proc.stdout:
-                # Some logs from mlx or tqdm come separated by \r, let's clean it up
-                for subline in line.replace("\r", "\n").split("\n"):
-                    subline = subline.strip()
-                    if not subline:
-                        continue
-                    
+                # Keep logs readable
+                # Handle carriage returns from tqdm/mlx_lm specifically without breaking splitlines
+                clean_lines = []
+                # First split by \r to break apart single-line progress bars
+                parts = line.split('\r')
+                for p in parts:
+                    # Then split by regular newlines
+                    for s in p.split('\n'):
+                        s = s.strip()
+                        if s:
+                            clean_lines.append(s)
+                
+                for subline in clean_lines:
                     # Store lines for error reporting
                     error_tail.append(subline)
                     if len(error_tail) > 15:
