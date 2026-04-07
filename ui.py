@@ -488,109 +488,136 @@ class MainView(Vertical):
             output.add_output(">   or    give up   to stop.")
 
     def _run_lora_training(self, target_model: str, train_dir: str) -> None:
-        """Execute mlx_lm.lora in a background thread and parse its output for progress."""
-        import subprocess
-        import re
-        output = self.query_one("#output_view", OutputView)
+        """Execute mlx_lm.lora directly in Python without a subprocess."""
+        import sys
         progress_bar = self.query_one("#robot_progress", RobotProgressBar)
         
         total_iters = 200
         
-        # We assume mlx_lm is installed in the same environment executing the app
-        cmd = [
-            "mlx_lm.lora",
-            "--model", target_model,
-            "--train",
-            "--data", train_dir,
-            "--batch-size", "1",
-            "--num-layers", "16",
-            "--iters", str(total_iters),
-            "--learning-rate", "1e-5",
-            "--adapter-path", os.path.join(train_dir, "adapters_89times_custom")
-        ]
-        
         try:
-            # Use Popen to stream output line-by-line
-            # Crucially, on macOS + MLX, Popen needs a copy of the parent env
-            # plus explicitly disabling metal async compilation if we hit abort() traps
-            env = os.environ.copy()
-            # MLX has memory/compiler quirks when run inside a background thread subprocess
-            # This environment variable forces synchronous execution
-            env["MLX_METAL_JIT_CACHE"] = "1" 
+            # We attempt to import mlx_lm here so it only loads if the user actually clicks Train.
+            import mlx.core as mx
+            import mlx_lm
+            import mlx_lm.lora
+            import mlx.optimizers as optim
+            from mlx_lm.lora import load_dataset, linear_to_lora_layers
+        except ImportError:
+            self.app.call_from_thread(self._emit, "> ERROR: mlx_lm is not installed in this environment.")
+            self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
+            self.app.call_from_thread(self._stop_robot)
+            return
+
+        class RetroTVCallback:
+            """Custom callback to update the UI during MLX training."""
+            def __init__(self, ui, pbar, total):
+                self.ui = ui
+                self.pbar = pbar
+                self.total = total
+                
+            def on_train_loss_report(self, info: dict):
+                # info has: 'iteration', 'train_loss', 'learning_rate', 'tokens_sec', 'trained_tokens'
+                current_iter = info.get('iteration', 0)
+                loss = info.get('train_loss', 0.0)
+                
+                # Update visual progress
+                prog = min(1.0, current_iter / self.total)
+                self.ui.app.call_from_thread(setattr, self.pbar, "progress", prog)
+                
+                # Update Status bar
+                self.ui.app.call_from_thread(
+                    self.ui.update_status, 
+                    f"◼ TRAINING: {current_iter}/{self.total}  |  LOSS: {loss:.3f}"
+                )
+                
+                # Log milestone
+                if current_iter % 50 == 0:
+                    self.ui.app.call_from_thread(
+                        self.ui._emit, 
+                        f"> Iter {current_iter}: Train loss {loss:.3f}, Tokens/sec: {info.get('tokens_sec', 0):.1f}"
+                    )
             
-            proc = subprocess.Popen(
-                cmd, 
-                cwd=train_dir, 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.STDOUT, 
-                text=True,
-                bufsize=1,
-                env=env
+            def on_val_loss_report(self, info: dict):
+                val_loss = info.get('val_loss', 0.0)
+                self.ui.app.call_from_thread(
+                    self.ui._emit, 
+                    f"> Val loss: {val_loss:.3f}"
+                )
+
+        try:
+            self.app.call_from_thread(self._emit, f"> Loading model: {target_model}...")
+            
+            # 1. Load the model and datasets
+            model, tokenizer = mlx_lm.load(target_model)
+            
+            train_set, valid_set, test_set = load_dataset(
+                custom_dataset=train_dir,
+                tokenizer=tokenizer,
             )
             
-            error_tail = []
+            self.app.call_from_thread(self._emit, "> Injecting LoRA adapters...")
+            # 2. Inject LoRA adapters into the last 16 layers
+            linear_to_lora_layers(model, num_lora_layers=16)
             
-            for line in proc.stdout:
-                # Keep logs readable
-                # Handle carriage returns from tqdm/mlx_lm specifically without breaking splitlines
-                clean_lines = []
-                # First split by \r to break apart single-line progress bars
-                parts = line.split('\r')
-                for p in parts:
-                    # Then split by regular newlines
-                    for s in p.split('\n'):
-                        s = s.strip()
-                        if s:
-                            clean_lines.append(s)
-                
-                for subline in clean_lines:
-                    # Store lines for error reporting
-                    error_tail.append(subline)
-                    if len(error_tail) > 15:
-                        error_tail.pop(0)
-                        
-                    # Also write EVERY LINE from MLX to the console output so you can see it!
-                    self.app.call_from_thread(self._emit, f"> {subline}")
-                        
-                    # Look for "Iter X:"
-                    match = re.search(r'Iter\s+(\d+):', subline)
-                    if match:
-                        current_iter = int(match.group(1))
-                        # Update the visual robot progress bar!
-                        prog = min(1.0, current_iter / total_iters)
-                        self.app.call_from_thread(setattr, progress_bar, "progress", prog)
-                        
-                        # Extract loss and update the status bar
-                        loss_match = re.search(r'loss\s+([0-9.]+)', subline)
-                        loss_str = f"  |  LOSS: {loss_match.group(1)}" if loss_match else ""
-                        
-                        self.app.call_from_thread(
-                            self.update_status, 
-                            f"◼ TRAINING: {current_iter}/{total_iters}{loss_str}"
-                        )
+            # Freeze the main model parameters, only train LoRA
+            model.freeze()
+            for l in model.leaf_modules().values():
+                if hasattr(l, "weight") and not hasattr(l, "bias"):
+                    l.unfreeze()
                     
-                    # Print important milestones to the terminal log (keep this just in case)
-                    elif "Saved adapter" in subline or "Trainable parameters" in subline:
-                        pass # handled by the raw emit above
+            # 3. Setup optimizer
+            learning_rate = 1e-5
+            optimizer = optim.Adam(learning_rate=learning_rate)
             
-            proc.wait()
+            self.app.call_from_thread(self._emit, "> Starting training loop...")
             
-            if proc.returncode == 0:
-                self.app.call_from_thread(setattr, progress_bar, "progress", 1.0)
-                self.app.call_from_thread(self._emit, "> Training complete! Adapters saved to:")
-                self.app.call_from_thread(self._emit, f">   {os.path.join(train_dir, 'adapters_89times_custom')}")
-                self.app.call_from_thread(self._emit, "> ")
-                self.app.call_from_thread(self._emit, "> To fuse into a standalone model, open a regular terminal and run:")
-                self.app.call_from_thread(self._emit, f">   mlx_lm.fuse --model {target_model} --adapter-path ~/.retrotv/training/adapters_89times_custom --save-path ~/.retrotv/models/89times-custom")
-                self.app.call_from_thread(self.update_status, "◼ TRAINING COMPLETE")
-            else:
-                self.app.call_from_thread(self._emit, "> ERROR: Training failed.")
-                for err_line in error_tail:
-                    self.app.call_from_thread(self._emit, f"> {err_line}")
-                self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
-                
+            # 4. Train!
+            adapter_path = os.path.join(train_dir, "adapters_89times_custom")
+            
+            # Create dummy args class
+            class DummyArgs:
+                def __init__(self):
+                    self.batch_size = 1
+                    self.iters = total_iters
+                    self.steps_per_report = 10
+                    self.steps_per_eval = 100
+                    self.val_batches = 10
+                    self.max_seq_length = 2048
+                    self.grad_checkpoint = False
+                    self.save_every = 100
+                    self.resume_adapter_file = None
+                    self.learning_rate = 1e-5
+                    self.adapter_path = adapter_path
+                    self.grad_accumulation_steps = 1
+            
+            args = DummyArgs()
+            
+            mlx_lm.lora.train_model(
+                args=args,
+                model=model,
+                train_set=train_set,
+                valid_set=valid_set,
+                training_callback=RetroTVCallback(self, progress_bar, total_iters),
+                adapter_path=adapter_path,
+                lr=args.learning_rate,
+                opt_class=optim.Adam,
+                optimizer_config={},
+                adapter_file="adapters.safetensors"
+            )
+            
+            self.app.call_from_thread(setattr, progress_bar, "progress", 1.0)
+            self.app.call_from_thread(self._emit, "> Training complete! Adapters saved to:")
+            self.app.call_from_thread(self._emit, f">   {adapter_path}")
+            self.app.call_from_thread(self._emit, "> ")
+            self.app.call_from_thread(self._emit, "> To fuse into a standalone model, open a regular terminal and run:")
+            self.app.call_from_thread(self._emit, f">   mlx_lm.fuse --model {target_model} --adapter-path {adapter_path} --save-path ~/.retrotv/models/89times-custom")
+            self.app.call_from_thread(self.update_status, "◼ TRAINING COMPLETE")
+            
         except Exception as e:
+            import traceback
+            err_msg = traceback.format_exc()
             self.app.call_from_thread(self._emit, f"> ERROR running training: {e}")
+            for line in err_msg.splitlines()[-10:]:
+                self.app.call_from_thread(self._emit, f"> {line}")
             self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
             
         self.app.call_from_thread(self._stop_robot)
