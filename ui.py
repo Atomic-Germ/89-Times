@@ -11,6 +11,7 @@ from textual.widgets import Input, Label, Static
 from animations import RobotAnimation, RobotProgressBar
 from backend_client import BackendClient
 from commands import HELP_TEXT, CommandHistory
+from dataset_manager import DatasetManager
 from game_runner import GameRunner
 from library import GameLibrary
 
@@ -35,6 +36,7 @@ class MainView(Vertical):
         super().__init__(**kwargs)
         self._history = CommandHistory()
         self._library = GameLibrary()
+        self._dataset = DatasetManager()
         # Set when the debug loop hits max_retries and a fallback model is available.
         # Holds (last_script, game_name, last_error) while we wait for the user
         # to type 'fallback' or 'give up'.
@@ -46,6 +48,17 @@ class MainView(Vertical):
 
     def compose(self) -> ComposeResult:
         yield StatusBar("◼ SYSTEM: READY  |  MODEL: READY", id="status_bar")
+        yield Static(
+            r"""
+  ██████╗ █████╗        ████████╗██╗███╗   ███╗███████╗███████╗
+  ██╔══██╗╚════╝           ██╔══╝██║████╗ ████║██╔════╝██╔════╝
+  ╚═════╝ ▓▓▓▓▓   ░░░░░    ║ ██╗ ██║██╔████╔██║█████╗  ███████╗
+  > _     ▓▓▓▓▓   ░░░░░    ║ ╚═╝ ██║██║╚██╔╝██║██╔══╝  ╚════██║
+  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄    ╚════╝╚═╝╚═╝ ╚═╝ ╚═╝███████╗███████║
+  [  RETRO TV  •  READY ]                       ╚══════╝╚══════╝
+""",
+            id="splash_logo",
+        )
         yield RobotAnimation(id="robot_animation")
         yield RobotProgressBar(id="robot_progress")
         yield OutputView(id="output_view")
@@ -90,12 +103,101 @@ class MainView(Vertical):
     def handle_command(self, command: str) -> None:
         lower = command.strip().lower()
         output = self.query_one("#output_view", OutputView)
+        
+        # Hide the splash logo as soon as the user interacts
+        try:
+            splash = self.query_one("#splash_logo")
+            if splash.display:
+                splash.display = False
+        except Exception:
+            pass
+
+        # ── dataset list ──────────────────────────────────────────────
+        if lower == "dataset list":
+            entries = self._dataset.get_entries()
+            if not entries:
+                output.add_output("> Local dataset is empty. Successful games will be added here automatically.")
+            else:
+                output.add_output("  ┌──────┬────────────────────────────────────────────────────────┐")
+                output.add_output("  │ ID   │ PROMPT                                                 │")
+                output.add_output("  ├──────┼────────────────────────────────────────────────────────┤")
+                for idx, entry in enumerate(entries):
+                    # Find the user prompt
+                    prompt = ""
+                    for msg in entry.get("messages", []):
+                        if msg.get("role") == "user":
+                            prompt = msg.get("content", "")
+                            break
+                    # Truncate
+                    prompt = prompt.replace("\n", " ")[:50]
+                    output.add_output(f"  │ {idx:<4} │ {prompt:<54} │")
+                output.add_output("  └──────┴────────────────────────────────────────────────────────┘")
+            return
+
+        # ── dataset remove <id> ─────────────────────────────────────────
+        dataset_rm_m = re.match(r'^dataset\s+remove\s+(\d+)$', lower)
+        if dataset_rm_m:
+            idx = int(dataset_rm_m.group(1))
+            if self._dataset.remove_entry(idx):
+                output.add_output(f"> Removed entry [{idx}] from the local dataset.")
+            else:
+                output.add_output(f"> ERROR: Could not find dataset entry with ID [{idx}]. Use 'dataset list' to see available IDs.")
+            return
+
+        # ── dataset add <name> ──────────────────────────────────────────
+        dataset_add_m = re.match(r'^dataset\s+add\s+(\w+)$', lower)
+        if dataset_add_m:
+            name = dataset_add_m.group(1).capitalize()
+            script = self._library.load_game(name)
+            if not script:
+                output.add_output(f"> ERROR: No saved game named '{name}' found in library.")
+            else:
+                # Add with a generic prompt since we don't know the exact original
+                self._dataset.add_entry(f"Create {name}", script)
+                output.add_output(f"> Added '{name}' from the library into the local dataset.")
+            return
+
+        # ── dataset train ───────────────────────────────────────────────
+        if lower == "dataset train":
+            entries = self._dataset.get_entries()
+            if len(entries) < 2:
+                output.add_output(f"> ERROR: You need at least 2 successful games in your dataset to train.")
+                output.add_output(f"> Currently you have {len(entries)}.")
+                return
+
+            import subprocess
+            from config import load_config
+            cfg = load_config()
+            target_model = cfg.model
+            
+            output.add_output("> Preparing dataset splits (train.jsonl / valid.jsonl)...")
+            train_dir = os.path.expanduser("~/.retrotv/training")
+            
+            if not self._dataset.prepare_training_data(train_dir):
+                output.add_output("> ERROR: Failed to prepare dataset files.")
+                return
+                
+            output.add_output(f"> Starting MLX LoRA training on '{target_model}'.")
+            output.add_output(f"> Using {len(entries)} total games. Check the terminal window where you ran 89-Times for verbose output.")
+            
+            self.update_status(f"◼ TRAINING: {target_model}…")
+            self._start_robot_coding()
+            
+            threading.Thread(
+                target=self._run_lora_training,
+                args=(target_model, train_dir),
+                daemon=True,
+            ).start()
+            return
 
         # ── help ──────────────────────────────────────────────────────
         if lower == "help":
-            output.add_output("> Available commands:")
+            output.add_output("  ┌────────────────────────────────────────────────────────┐")
+            output.add_output("  │                     SYSTEM MANUAL                      │")
+            output.add_output("  ├───────────────────────────────┬────────────────────────┤")
             for cmd, desc in HELP_TEXT.items():
-                output.add_output(f">   {cmd:<45} {desc}")
+                output.add_output(f"  │ {cmd:<29} │ {desc:<22} │")
+            output.add_output("  └───────────────────────────────┴────────────────────────┘")
             return
 
         # ── list ──────────────────────────────────────────────────────
@@ -104,10 +206,16 @@ class MainView(Vertical):
             if not games:
                 output.add_output("> No saved games yet. Generate one with: run <GameName>")
             else:
-                output.add_output(f"> {len(games)} saved game(s):")
+                # Add a fancy table header
+                output.add_output("  ┌────────────────────────────────┬─────────────────┐")
+                output.add_output("  │ GAME NAME                      │ CREATED         │")
+                output.add_output("  ├────────────────────────────────┼─────────────────┤")
                 for g in games:
                     created = g.get("created", "")[:10]
-                    output.add_output(f">   {g['name']:<30} saved {created}")
+                    # Truncate long names to fit 30 chars
+                    name = g['name'][:30]
+                    output.add_output(f"  │ {name:<30} │ {created:<15} │")
+                output.add_output("  └────────────────────────────────┴─────────────────┘")
             return
 
         # ── load <name> ───────────────────────────────────────────────
@@ -232,6 +340,7 @@ class MainView(Vertical):
             status_cb=self._emit,
             fallback_model=fallback,
             on_fix_status=on_fix_status_load,
+            original_prompt=None, # We don't save loaded games back to the dataset
         )
 
         if outcome == "success":
@@ -295,6 +404,13 @@ class MainView(Vertical):
         )
         fallback = cfg.fallback_model.strip() or None
 
+        # Reconstruct the exact prompt string that the user provided
+        prompt_str = f"Create {game_name}"
+        if difficulty:
+            prompt_str += f" ({difficulty})"
+        if description:
+            prompt_str += f": {description}"
+
         outcome, final_script, last_error = runner.run_with_debug_loop(
             script=script,
             game_name=game_name,
@@ -302,6 +418,7 @@ class MainView(Vertical):
             status_cb=self._emit,
             fallback_model=fallback,
             on_fix_status=on_fix_status,
+            original_prompt=prompt_str,
         )
 
         if outcome == "success":
@@ -369,6 +486,44 @@ class MainView(Vertical):
             )
             output.add_output(">   or    give up   to stop.")
 
+    def _run_lora_training(self, target_model: str, train_dir: str) -> None:
+        """Execute mlx_lm.lora in a background thread."""
+        import subprocess
+        output = self.query_one("#output_view", OutputView)
+        
+        # We assume mlx_lm is installed in the same environment executing the app
+        cmd = [
+            "mlx_lm.lora",
+            "--model", target_model,
+            "--train",
+            "--data", train_dir,
+            "--batch-size", "1",
+            "--num-layers", "16",
+            "--iters", "200",  # Shorter run for custom local testing (approx ~10% of our original 2000 run)
+            "--learning-rate", "1e-5",
+            "--adapter-path", os.path.join(train_dir, "adapters_89times_custom")
+        ]
+        
+        try:
+            proc = subprocess.run(cmd, cwd=train_dir, capture_output=True, text=True)
+            if proc.returncode == 0:
+                self.app.call_from_thread(self._emit, "> Training complete! Adapters saved to:")
+                self.app.call_from_thread(self._emit, f">   {os.path.join(train_dir, 'adapters_89times_custom')}")
+                self.app.call_from_thread(self._emit, "> ")
+                self.app.call_from_thread(self._emit, "> To fuse into a standalone model, open a regular terminal and run:")
+                self.app.call_from_thread(self._emit, f">   mlx_lm.fuse --model {target_model} --adapter-path ~/.retrotv/training/adapters_89times_custom --save-path ~/.retrotv/models/89times-custom")
+                self.app.call_from_thread(self.update_status, "◼ TRAINING COMPLETE")
+            else:
+                self.app.call_from_thread(self._emit, "> ERROR: Training failed.")
+                self.app.call_from_thread(self._emit, f"> {proc.stderr[-500:]}")
+                self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
+                
+        except Exception as e:
+            self.app.call_from_thread(self._emit, f"> ERROR running training: {e}")
+            self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
+            
+        self.app.call_from_thread(self._stop_robot)
+
     def _run_fallback(
         self, script: str, game_name: str, last_error: str, fallback_model: str
     ) -> None:
@@ -382,6 +537,10 @@ class MainView(Vertical):
                 f"◼ FALLBACK FIX: {game_name} — {stage}…",
             )
 
+        # Reconstruct prompt for dataset if it succeeds
+        # We don't have the exact difficulty/desc here easily, but a basic prompt is better than nothing
+        prompt_str = f"Create {game_name}"
+
         # Start robot animation for fallback
         self.app.call_from_thread(self._start_robot_fixing)
         outcome, final_script = runner.run_with_fallback_model(
@@ -392,6 +551,7 @@ class MainView(Vertical):
             status_cb=self._emit,
             fallback_model=fallback_model,
             on_fix_status=on_fix_status_fb,
+            original_prompt=prompt_str,
         )
         self.app.call_from_thread(self._stop_robot)
         status = f"◼ RUNNING: {game_name}" if outcome == "success" else "◼ SYSTEM: READY"

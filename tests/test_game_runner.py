@@ -32,6 +32,19 @@ def _proc(returncode: int | None, stderr: bytes = b"") -> MagicMock:
     return proc
 
 
+# A minimal valid pygame script for tests
+VALID_PYGAME_SCRIPT = '''import pygame
+pygame.init()
+screen = pygame.display.set_mode((800, 600))
+running = True
+while running:
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+pygame.quit()
+'''
+
+
 # --------------------------------------------------------------------------- #
 # _try_run
 # --------------------------------------------------------------------------- #
@@ -48,11 +61,15 @@ class TestTryRun:
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
             patch("game_runner.py_compile.compile"),
+            patch("game_runner.GameRunner._validate_script", return_value=None),
+            patch("game_runner.GameRunner._auto_fix_script", return_value=("import pygame", [])),
         ):
             result = runner._try_run("import pygame")
 
         assert result["crashed"] is False
         assert result["returncode"] is None
+        assert result["script"] == "import pygame"
+        assert result["fixes"] == []
 
     def test_crash_on_nonzero_exit(self):
         runner = self._runner()
@@ -62,6 +79,8 @@ class TestTryRun:
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
             patch("game_runner.py_compile.compile"),
+            patch("game_runner.GameRunner._validate_script", return_value=None),
+            patch("game_runner.GameRunner._auto_fix_script", return_value=("bad code", [])),
         ):
             result = runner._try_run("bad code")
 
@@ -77,6 +96,8 @@ class TestTryRun:
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
             patch("game_runner.py_compile.compile"),
+            patch("game_runner.GameRunner._validate_script", return_value=None),
+            patch("game_runner.GameRunner._auto_fix_script", return_value=("# demo", [])),
         ):
             result = runner._try_run("# demo")
 
@@ -91,6 +112,8 @@ class TestTryRun:
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
             patch("game_runner.py_compile.compile"),
+            patch("game_runner.GameRunner._validate_script", return_value=None),
+            patch("game_runner.GameRunner._auto_fix_script", return_value=("bad", [])),
         ):
             result = runner._try_run("bad")
 
@@ -105,6 +128,8 @@ class TestTryRun:
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
             patch("game_runner.py_compile.compile"),
+            patch("game_runner.GameRunner._validate_script", return_value=None),
+            patch("game_runner.GameRunner._auto_fix_script", return_value=("import pygame", [])),
         ):
             runner._try_run("import pygame")
 
@@ -120,6 +145,8 @@ class TestTryRun:
             patch("game_runner.GameRunner._write_temp", return_value="/tmp/x.py"),
             patch("game_runner.time.sleep"),
             patch("game_runner.py_compile.compile"),
+            patch("game_runner.GameRunner._validate_script", return_value=None),
+            patch("game_runner.GameRunner._auto_fix_script", return_value=("import pygame", [])),
         ):
             runner._try_run("import pygame")
 
@@ -136,18 +163,20 @@ class TestRunWithDebugLoop:
     def _runner(self, max_retries: int = 3) -> GameRunner:
         return GameRunner(max_retries=max_retries, crash_wait=0.0)
 
-    def _crash(self, error: str = "SomeError") -> dict:
-        return {"crashed": True, "error": error, "returncode": 1, "path": ""}
+    def _crash(self, error: str = "SomeError", script: str = "code") -> dict:
+        return {"crashed": True, "error": error, "returncode": 1, "path": "",
+                "script": script, "fixes": []}
 
-    def _ok(self) -> dict:
-        return {"crashed": False, "error": "", "returncode": None, "path": ""}
+    def _ok(self, script: str = "code") -> dict:
+        return {"crashed": False, "error": "", "returncode": None, "path": "",
+                "script": script, "fixes": []}
 
     # ── Success paths ─────────────────────────────────────────────────
 
     def test_success_on_first_attempt(self):
         runner = self._runner()
         messages: list[str] = []
-        with patch.object(runner, "_try_run", return_value=self._ok()):
+        with patch.object(runner, "_try_run", return_value=self._ok("good code")):
             outcome, script, _ = runner.run_with_debug_loop(
                 "good code", "Tetris", _make_client(), messages.append
             )
@@ -159,7 +188,7 @@ class TestRunWithDebugLoop:
         runner = self._runner()
         messages: list[str] = []
         client = _make_client("fixed code")
-        results = iter([self._crash(), self._ok()])
+        results = iter([self._crash(), self._ok("fixed code")])
         with patch.object(runner, "_try_run", side_effect=results):
             outcome, script, _ = runner.run_with_debug_loop(
                 "broken", "Pong", client, messages.append
@@ -173,7 +202,7 @@ class TestRunWithDebugLoop:
         runner = self._runner(max_retries=2)
         messages: list[str] = []
         client = _make_client("fixed")
-        results = iter([self._crash("AttributeError: foo"), self._ok()])
+        results = iter([self._crash("AttributeError: foo"), self._ok("fixed")])
         with patch.object(runner, "_try_run", side_effect=results):
             runner.run_with_debug_loop("bad", "Snake", client, messages.append)
         _, called_error, _ = client.fix_game.call_args[0]
@@ -240,14 +269,14 @@ class TestRunWithDebugLoop:
     def test_launch_message_emitted(self):
         runner = self._runner()
         messages: list[str] = []
-        with patch.object(runner, "_try_run", return_value=self._ok()):
+        with patch.object(runner, "_try_run", return_value=self._ok("x")):
             runner.run_with_debug_loop("x", "Test", _make_client(), messages.append)
         assert any("🕹" in m for m in messages)
 
     def test_fix_received_message_emitted_on_retry(self):
         runner = self._runner(max_retries=2)
         messages: list[str] = []
-        results = iter([self._crash(), self._ok()])
+        results = iter([self._crash(), self._ok("x")])
         with patch.object(runner, "_try_run", side_effect=results):
             runner.run_with_debug_loop("x", "Test", _make_client(), messages.append)
         assert any("Fix received" in m or "📦" in m for m in messages)
@@ -263,16 +292,18 @@ class TestRunWithFallbackModel:
         return GameRunner(crash_wait=0.0)
 
     def _crash(self) -> dict:
-        return {"crashed": True, "error": "err", "returncode": 1, "path": ""}
+        return {"crashed": True, "error": "err", "returncode": 1, "path": "",
+                "script": "code", "fixes": []}
 
-    def _ok(self) -> dict:
-        return {"crashed": False, "error": "", "returncode": None, "path": ""}
+    def _ok(self, script: str = "code") -> dict:
+        return {"crashed": False, "error": "", "returncode": None, "path": "",
+                "script": script, "fixes": []}
 
     def test_success_when_fix_works(self):
         runner = self._runner()
         messages: list[str] = []
         client = _make_client("fallback fixed")
-        with patch.object(runner, "_try_run", return_value=self._ok()):
+        with patch.object(runner, "_try_run", return_value=self._ok("fallback fixed")):
             outcome, script = runner.run_with_fallback_model(
                 "broken", "err", "Game", client, messages.append, "gpt-4o"
             )
@@ -310,14 +341,16 @@ class TestLastErrorPropagation:
         return GameRunner(max_retries=2, crash_wait=0.0)
 
     def _crash(self, error="crash msg"):
-        return {"crashed": True, "error": error, "returncode": 1, "path": ""}
+        return {"crashed": True, "error": error, "returncode": 1, "path": "",
+                "script": "code", "fixes": []}
 
-    def _ok(self):
-        return {"crashed": False, "error": "", "returncode": None, "path": ""}
+    def _ok(self, script: str = "good"):
+        return {"crashed": False, "error": "", "returncode": None, "path": "",
+                "script": script, "fixes": []}
 
     def test_last_error_empty_on_success(self):
         runner = self._runner()
-        with patch.object(runner, "_try_run", return_value=self._ok()):
+        with patch.object(runner, "_try_run", return_value=self._ok("good")):
             outcome, _, last_error = runner.run_with_debug_loop(
                 "good", "Game", _make_client(), lambda _: None
             )
@@ -362,10 +395,12 @@ class TestPriorErrorsForwarding:
         return GameRunner(max_retries=3, crash_wait=0.0)
 
     def _crash(self, error="err"):
-        return {"crashed": True, "error": error, "returncode": 1, "path": ""}
+        return {"crashed": True, "error": error, "returncode": 1, "path": "",
+                "script": "x", "fixes": []}
 
     def _ok(self):
-        return {"crashed": False, "error": "", "returncode": None, "path": ""}
+        return {"crashed": False, "error": "", "returncode": None, "path": "",
+                "script": "x", "fixes": []}
 
     def test_no_prior_errors_on_first_fix_attempt(self):
         """On attempt 1 crash → fix call receives prior_errors=None."""
@@ -506,6 +541,8 @@ class TestPreLaunchSyntaxCheck:
             )) as mock_popen,
             patch("game_runner.time.sleep"),
             patch("game_runner.py_compile.compile"),
+            patch("game_runner.GameRunner._validate_script", return_value=None),
+            patch("game_runner.GameRunner._auto_fix_script", return_value=("import sys\nprint('ok')\n", [])),
         ):
             result = runner._try_run("import sys\nprint('ok')\n")
         mock_popen.assert_called_once()
@@ -557,3 +594,167 @@ class TestCrashWaitConfig:
             finally:
                 cfg_module._retrotv_dir = original
         assert cfg.crash_wait == 8.5
+
+
+# --------------------------------------------------------------------------- #
+# Validation and auto-fix
+# --------------------------------------------------------------------------- #
+
+class TestValidateScript:
+    """Tests for _validate_script."""
+
+    def test_valid_script_passes(self):
+        from game_runner import GameRunner
+        script = VALID_PYGAME_SCRIPT
+        assert GameRunner._validate_script(script) is None
+
+    def test_missing_init_fails(self):
+        from game_runner import GameRunner
+        script = '''import pygame
+screen = pygame.display.set_mode((800, 600))
+running = True
+while running:
+    pass
+pygame.quit()
+'''
+        error = GameRunner._validate_script(script)
+        assert error is not None
+        assert "pygame.init()" in error
+
+    def test_missing_display_fails(self):
+        from game_runner import GameRunner
+        script = '''import pygame
+pygame.init()
+running = True
+while running:
+    pass
+pygame.quit()
+'''
+        error = GameRunner._validate_script(script)
+        assert error is not None
+        assert "display.set_mode" in error
+
+    def test_missing_loop_fails(self):
+        from game_runner import GameRunner
+        script = '''import pygame
+pygame.init()
+screen = pygame.display.set_mode((800, 600))
+pygame.quit()
+'''
+        error = GameRunner._validate_script(script)
+        assert error is not None
+        assert "main game loop" in error
+
+    def test_missing_running_var_fails(self):
+        """Script with 'while running:' but no 'running = ...' should no longer fail validation since auto-fix handles it."""
+        from game_runner import GameRunner
+        script = '''import pygame
+pygame.init()
+screen = pygame.display.set_mode((800, 600))
+while running:
+    pass
+pygame.quit()
+'''
+        error = GameRunner._validate_script(script)
+        assert error is None
+
+    def test_game_running_var_accepted(self):
+        """Alternative loop variable names should work."""
+        from game_runner import GameRunner
+        script = '''import pygame
+pygame.init()
+screen = pygame.display.set_mode((800, 600))
+game_running = True
+while game_running:
+    pass
+pygame.quit()
+'''
+        assert GameRunner._validate_script(script) is None
+
+    def test_while_not_done_accepted(self):
+        """'while not done' pattern should work."""
+        from game_runner import GameRunner
+        script = '''import pygame
+pygame.init()
+screen = pygame.display.set_mode((800, 600))
+done = False
+while not done:
+    pass
+pygame.quit()
+'''
+        assert GameRunner._validate_script(script) is None
+
+
+class TestAutoFixScript:
+    """Tests for _auto_fix_script."""
+
+    def test_no_fix_needed(self):
+        from game_runner import GameRunner
+        script = VALID_PYGAME_SCRIPT
+        fixed, fixes = GameRunner._auto_fix_script(script)
+        assert fixes == []
+        # Strip to handle any trailing newline differences
+        assert fixed.strip() == script.strip()
+
+    def test_injects_running_var(self):
+        """Should inject 'running = True' when missing."""
+        from game_runner import GameRunner
+        script = '''import pygame
+pygame.init()
+screen = pygame.display.set_mode((800, 600))
+clock = pygame.time.Clock()
+while running:
+    pass
+pygame.quit()
+'''
+        fixed, fixes = GameRunner._auto_fix_script(script)
+        assert len(fixes) == 1
+        assert "running = True" in fixes[0]
+        assert "running = True" in fixed
+        # Verify it's before the while loop
+        assert fixed.index("running = True") < fixed.index("while running:")
+
+    def test_does_not_inject_for_while_True(self):
+        """Should not try to inject for 'while True:'."""
+        from game_runner import GameRunner
+        script = '''import pygame
+pygame.init()
+screen = pygame.display.set_mode((800, 600))
+while True:
+    pass
+pygame.quit()
+'''
+        fixed, fixes = GameRunner._auto_fix_script(script)
+        assert fixes == []
+
+
+class TestAutoFixIntegration:
+    """Integration tests for auto-fix in the debug loop."""
+
+    def test_auto_fix_reported_in_status(self):
+        """Auto-fixes should be reported via status callback."""
+        from game_runner import GameRunner
+        from unittest.mock import MagicMock, patch
+        
+        runner = GameRunner(crash_wait=0.0)
+        messages = []
+        
+        # Mock _try_run to return a result with fixes
+        mock_result = {
+            "crashed": False,
+            "error": "",
+            "returncode": None,
+            "path": "",
+            "script": "fixed script",
+            "fixes": ["Added 'running = True' before game loop"]
+        }
+        
+        with patch.object(runner, "_try_run", return_value=mock_result):
+            outcome, script, _ = runner.run_with_debug_loop(
+                "original", "Test", MagicMock(), messages.append
+            )
+        
+        assert outcome == "success"
+        assert script == "fixed script"
+        assert any("Auto-fix" in m for m in messages)
+        assert any("running = True" in m for m in messages)

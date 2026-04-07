@@ -1,19 +1,20 @@
 /* ── RetroTV Game Generator — CRT terminal aesthetic ──────────────────── */
 
 Screen {
-    background: #000000;
-    color: #00ff41;
+    background: #050505; /* Dim background for the "room" */
 }
 
 MainView {
     height: 1fr;
+    margin: 1 4; /* Creates a monitor bezel effect */
+    border: heavy #1a1a1a; /* The physical plastic monitor casing */
     background: #000000;
 }
 
 StatusBar {
     height: 1;
-    background: #003300;
-    color: #00ff41;
+    background: #00ff41; /* Inverted for classic hardware indicator line */
+    color: #000000;
     text-style: bold;
     padding: 0 1;
     dock: top;
@@ -22,7 +23,8 @@ StatusBar {
 OutputView {
     height: 1fr;
     background: #000000;
-    padding: 0 1;
+    padding: 1 2;
+    scrollbar-size: 1 1;
     scrollbar-color: #003300;
     scrollbar-color-hover: #00ff41;
     scrollbar-color-active: #00ff41;
@@ -35,13 +37,14 @@ OutputView Label {
 Input {
     background: #000000;
     color: #00ff41;
-    border: tall #003300;
+    border: none;
+    border-top: solid #003300;
     height: 3;
     padding: 0 1;
 }
 
 Input:focus {
-    border: tall #00ff41;
+    border-top: solid #00ff41;
 }
 
 Input > .input--placeholder {
@@ -49,8 +52,8 @@ Input > .input--placeholder {
 }
 
 Footer {
-    background: #003300;
-    color: #00ff41;
+    background: #1a1a1a;
+    color: #005500;
 }
 
 /* ── Robot Animation ─────────────────────────────────────────────── */
@@ -79,4 +82,11 @@ RobotProgressBar {
 /* Scanline effect for robot (subtle) */
 RobotAnimation:focus {
     border: tall #00ff41;
+}
+
+#splash_logo {
+    color: #00cc33;
+    content-align: center middle;
+    margin: 1 0;
+    text-style: bold;
 }

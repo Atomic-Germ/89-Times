@@ -38,6 +38,35 @@ font = pygame.font.SysFont('Arial', 24)
 
 # ── Game objects ──────────────────────────────────────────────────────────────
 
+class Particle:
+    """A small square particle for explosion effects."""
+    def __init__(self, x, y, color):
+        self.x = x
+        self.y = y
+        self.color = color
+        self.size = random.randint(2, 6)
+        self.speed_x = random.uniform(-4, 4)
+        self.speed_y = random.uniform(-4, 4)
+        self.lifetime = 255  # Acts as an alpha/timer
+        self.decay_rate = random.uniform(5, 15)
+
+    def update(self):
+        self.x += self.speed_x
+        self.y += self.speed_y
+        self.lifetime -= self.decay_rate
+        return self.lifetime > 0
+
+    def draw(self, surface):
+        if self.lifetime > 0:
+            # We calculate a fading color by interpolating with black
+            fade_ratio = self.lifetime / 255.0
+            faded_color = (
+                int(self.color[0] * fade_ratio),
+                int(self.color[1] * fade_ratio),
+                int(self.color[2] * fade_ratio)
+            )
+            pygame.draw.rect(surface, faded_color, (int(self.x), int(self.y), self.size, self.size))
+
 class Paddle:
     def __init__(self):
         self.width  = PADDLE_WIDTH
@@ -90,8 +119,8 @@ class Ball:
 
 
 class Brick:
-    def __init__(self, row, col):
-        self.x     = col * (BRICK_WIDTH + BRICK_GAP)
+    def __init__(self, row, col, offset_x):
+        self.x     = offset_x + col * (BRICK_WIDTH + BRICK_GAP)
         self.y     = BRICK_TOP_MARGIN + row * (BRICK_HEIGHT + BRICK_GAP)
         self.color = [RED, GREEN, BLUE, CYAN, YELLOW][row % 5]
 
@@ -110,15 +139,18 @@ class Brick:
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def make_bricks():
-    return [Brick(r, c) for r in range(BRICK_ROWS) for c in range(BRICK_COLS)]
+    # Center the bricks horizontally
+    total_width = BRICK_COLS * BRICK_WIDTH + (BRICK_COLS - 1) * BRICK_GAP
+    offset_x = (WIDTH - total_width) // 2
+    return [Brick(r, c, offset_x) for r in range(BRICK_ROWS) for c in range(BRICK_COLS)]
 
 def reset_game():
-    return Paddle(), Ball(), make_bricks(), False, False, 0, 3
+    return Paddle(), Ball(), make_bricks(), [], False, False, 0, 3
 
 
 # ── Game state ────────────────────────────────────────────────────────────────
 
-paddle, ball, bricks, game_over, won, score, lives = reset_game()
+paddle, ball, bricks, particles, game_over, won, score, lives = reset_game()
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
 
@@ -129,7 +161,7 @@ while running:
             running = False
         elif event.type == pygame.KEYDOWN:
             if event.key == pygame.K_SPACE and game_over:
-                paddle, ball, bricks, game_over, won, score, lives = reset_game()
+                paddle, ball, bricks, particles, game_over, won, score, lives = reset_game()
 
     if not game_over:
         keys = pygame.key.get_pressed()
@@ -143,10 +175,28 @@ while running:
         # Brick collisions
         for brick in bricks[:]:
             if brick.is_hit(ball):
+                # Generate explosion particles
+                for _ in range(10):
+                    particles.append(Particle(
+                        brick.x + BRICK_WIDTH / 2, 
+                        brick.y + BRICK_HEIGHT / 2, 
+                        brick.color
+                    ))
                 bricks.remove(brick)
                 score += 10
-                ball.speed_y = -ball.speed_y
+                
+                # Simple ball bounce
+                # Determine if it was a horizontal or vertical hit based on center distance
+                dx = ball.x - (brick.x + BRICK_WIDTH / 2)
+                dy = ball.y - (brick.y + BRICK_HEIGHT / 2)
+                if abs(dx) > abs(dy):
+                    ball.speed_x = -ball.speed_x
+                else:
+                    ball.speed_y = -ball.speed_y
                 break
+
+        # Update particles
+        particles = [p for p in particles if p.update()]
 
         # Ball out of bounds
         if ball.y > HEIGHT:
@@ -156,6 +206,7 @@ while running:
                 won       = False
             else:
                 ball = Ball()
+                particles.clear()
 
         # Win condition
         if not bricks:
@@ -169,6 +220,9 @@ while running:
     ball.draw()
     for brick in bricks:
         brick.draw()
+        
+    for particle in particles:
+        particle.draw(screen)
 
     # Score and lives — always visible
     screen.blit(font.render(f'Score: {score}', True, WHITE), (10, 10))
