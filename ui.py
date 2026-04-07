@@ -488,9 +488,13 @@ class MainView(Vertical):
             output.add_output(">   or    give up   to stop.")
 
     def _run_lora_training(self, target_model: str, train_dir: str) -> None:
-        """Execute mlx_lm.lora in a background thread."""
+        """Execute mlx_lm.lora in a background thread and parse its output for progress."""
         import subprocess
+        import re
         output = self.query_one("#output_view", OutputView)
+        progress_bar = self.query_one("#robot_progress", RobotProgressBar)
+        
+        total_iters = 200
         
         # We assume mlx_lm is installed in the same environment executing the app
         cmd = [
@@ -500,14 +504,64 @@ class MainView(Vertical):
             "--data", train_dir,
             "--batch-size", "1",
             "--num-layers", "16",
-            "--iters", "200",  # Shorter run for custom local testing (approx ~10% of our original 2000 run)
+            "--iters", str(total_iters),
             "--learning-rate", "1e-5",
             "--adapter-path", os.path.join(train_dir, "adapters_89times_custom")
         ]
         
         try:
-            proc = subprocess.run(cmd, cwd=train_dir, capture_output=True, text=True)
+            # Use Popen to stream output line-by-line
+            proc = subprocess.Popen(
+                cmd, 
+                cwd=train_dir, 
+                stdout=subprocess.PIPE, 
+                stderr=subprocess.STDOUT, 
+                text=True,
+                bufsize=1
+            )
+            
+            error_tail = []
+            
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                    
+                error_tail.append(line)
+                if len(error_tail) > 15:
+                    error_tail.pop(0)
+                    
+                # Handle potential \r carriage returns from tqdm or mlx_lm
+                for subline in line.split('\r'):
+                    subline = subline.strip()
+                    if not subline:
+                        continue
+                        
+                    # Look for "Iter X:"
+                    match = re.search(r'Iter\s+(\d+):', subline)
+                    if match:
+                        current_iter = int(match.group(1))
+                        # Update the visual robot progress bar!
+                        prog = min(1.0, current_iter / total_iters)
+                        self.app.call_from_thread(setattr, progress_bar, "progress", prog)
+                        
+                        # Extract loss and update the status bar
+                        loss_match = re.search(r'loss\s+([0-9.]+)', subline)
+                        loss_str = f"  |  LOSS: {loss_match.group(1)}" if loss_match else ""
+                        
+                        self.app.call_from_thread(
+                            self.update_status, 
+                            f"◼ TRAINING: {current_iter}/{total_iters}{loss_str}"
+                        )
+                    
+                    # Print important milestones to the terminal log
+                    elif "Saved adapter" in subline or "Trainable parameters" in subline:
+                        self.app.call_from_thread(self._emit, f"> {subline}")
+            
+            proc.wait()
+            
             if proc.returncode == 0:
+                self.app.call_from_thread(setattr, progress_bar, "progress", 1.0)
                 self.app.call_from_thread(self._emit, "> Training complete! Adapters saved to:")
                 self.app.call_from_thread(self._emit, f">   {os.path.join(train_dir, 'adapters_89times_custom')}")
                 self.app.call_from_thread(self._emit, "> ")
@@ -516,7 +570,8 @@ class MainView(Vertical):
                 self.app.call_from_thread(self.update_status, "◼ TRAINING COMPLETE")
             else:
                 self.app.call_from_thread(self._emit, "> ERROR: Training failed.")
-                self.app.call_from_thread(self._emit, f"> {proc.stderr[-500:]}")
+                for err_line in error_tail:
+                    self.app.call_from_thread(self._emit, f"> {err_line}")
                 self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
                 
         except Exception as e:
