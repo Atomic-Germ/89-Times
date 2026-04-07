@@ -26,10 +26,10 @@ except ImportError:
 class Config:
     backend_url: str   = "http://localhost:8080"
     model:       str   = "bat2140/Qwen3-4B-Instruct-2507-mlx-8Bit"
-    timeout:     int   = 1200
-    temperature: float = 0.7
-    max_tokens:  int   = 8192
-    max_retries: int   = 3    # debug-loop retry count before offering fallback
+    timeout:     int   = 12000
+    temperature: float = 0.6
+    max_tokens:  int   = 81920
+    max_retries: int   = 5    # debug-loop retry count before offering fallback
     crash_wait:  float = 4.0  # seconds to wait before declaring a game "running"
     fallback_model: str = "introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit" # smarter model for the final retry (e.g. "gpt-4o")
 
@@ -55,10 +55,10 @@ _EXAMPLE_CONFIG = """\
 
 backend_url    = "http://localhost:8080"
 model          = "local-model"
-timeout        = 1200
-temperature    = 0.7
-max_tokens     = 8192
-max_retries    = 3
+timeout        = 12000
+temperature    = 0.6
+max_tokens     = 81920
+max_retries    = 5
 crash_wait     = 4.0   # increase on slow hardware, decrease for faster feedback
 # fallback_model = "gpt-4o"   # uncomment + set to enable smarter-model fallback
 """

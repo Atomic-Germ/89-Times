@@ -52,3 +52,31 @@ Footer {
     background: #003300;
     color: #00ff41;
 }
+
+/* ── Robot Animation ─────────────────────────────────────────────── */
+
+RobotAnimation {
+    height: auto;
+    min-height: 20;
+    max-height: 22;
+    background: #000000;
+    color: #00ff41;
+    text-align: center;
+    border: tall #003300;
+    margin: 0 1;
+    padding: 0;
+}
+
+RobotProgressBar {
+    height: 1;
+    background: #000000;
+    color: #00cc33;
+    text-align: center;
+    margin: 0 1;
+    padding: 0;
+}
+
+/* Scanline effect for robot (subtle) */
+RobotAnimation:focus {
+    border: tall #00ff41;
+}

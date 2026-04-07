@@ -8,6 +8,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.events import Key
 from textual.widgets import Input, Label, Static
 
+from animations import RobotAnimation, RobotProgressBar
 from backend_client import BackendClient
 from commands import HELP_TEXT, CommandHistory
 from game_runner import GameRunner
@@ -45,6 +46,8 @@ class MainView(Vertical):
 
     def compose(self) -> ComposeResult:
         yield StatusBar("◼ SYSTEM: READY  |  MODEL: READY", id="status_bar")
+        yield RobotAnimation(id="robot_animation")
+        yield RobotProgressBar(id="robot_progress")
         yield OutputView(id="output_view")
         yield Input(placeholder=">_ ", id="prompt")
 
@@ -117,6 +120,7 @@ class MainView(Vertical):
             else:
                 output.add_output(f"> Launching saved game: {name}")
                 self.update_status(f"◼ LOADING: {name}")
+                self._start_robot_coding()
                 threading.Thread(
                     target=self._run_script_with_debug_loop,
                     args=(script, name),
@@ -183,6 +187,8 @@ class MainView(Vertical):
                 output.add_output(
                     f"> Generating {game_name}{diff_label}{desc_label}…  please wait"
                 )
+                # Start robot coding animation
+                self._start_robot_coding()
                 thread = threading.Thread(
                     target=self._generate_game,
                     args=(game_name, difficulty, description),
@@ -213,6 +219,7 @@ class MainView(Vertical):
         fallback = cfg.fallback_model.strip() or None
 
         def on_fix_status_load(stage: str) -> None:
+            self.app.call_from_thread(self._start_robot_fixing)
             self.app.call_from_thread(
                 self.update_status,
                 f"◼ FIXING: {game_name} — {stage}…",
@@ -228,10 +235,12 @@ class MainView(Vertical):
         )
 
         if outcome == "success":
+            self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
                 self.update_status, f"◼ RUNNING: {game_name}"
             )
         elif outcome == "max_retries":
+            self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
                 self._set_pending_fallback, final_script, game_name, last_error
             )
@@ -239,6 +248,7 @@ class MainView(Vertical):
                 self.update_status, "◼ AWAITING DECISION"
             )
         else:
+            self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(self.update_status, "◼ SYSTEM: READY")
 
     def _generate_game(self, game_name: str, difficulty: str | None, description: str | None = None) -> None:
@@ -254,6 +264,7 @@ class MainView(Vertical):
             )
 
         def on_fix_status(stage: str) -> None:
+            self.app.call_from_thread(self._start_robot_fixing)
             self.app.call_from_thread(
                 self.update_status,
                 f"◼ FIXING: {game_name} — {stage}…",
@@ -294,11 +305,13 @@ class MainView(Vertical):
         )
 
         if outcome == "success":
+            self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
                 self.update_status, f"◼ RUNNING: {game_name}"
             )
         elif outcome == "max_retries":
             # Store state — next user input will be their decision
+            self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
                 self._set_pending_fallback, final_script, game_name, last_error
             )
@@ -306,6 +319,7 @@ class MainView(Vertical):
                 self.update_status, "◼ AWAITING DECISION"
             )
         else:  # gave_up / no_backend
+            self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
                 self.update_status, "◼ SYSTEM: READY"
             )
@@ -362,11 +376,14 @@ class MainView(Vertical):
         client = BackendClient()
         runner = GameRunner()
         def on_fix_status_fb(stage: str) -> None:
+            self.app.call_from_thread(self._start_robot_fixing)
             self.app.call_from_thread(
                 self.update_status,
                 f"◼ FALLBACK FIX: {game_name} — {stage}…",
             )
 
+        # Start robot animation for fallback
+        self.app.call_from_thread(self._start_robot_fixing)
         outcome, final_script = runner.run_with_fallback_model(
             script=script,
             last_error=last_error,
@@ -376,6 +393,7 @@ class MainView(Vertical):
             fallback_model=fallback_model,
             on_fix_status=on_fix_status_fb,
         )
+        self.app.call_from_thread(self._stop_robot)
         status = f"◼ RUNNING: {game_name}" if outcome == "success" else "◼ SYSTEM: READY"
         self.app.call_from_thread(self.update_status, status)
 
@@ -391,3 +409,28 @@ class MainView(Vertical):
 
     def update_status(self, status: str) -> None:
         self.query_one("#status_bar", StatusBar).update(status)
+
+    # ------------------------------------------------------------------ #
+    # Robot Animation Control
+    # ------------------------------------------------------------------ #
+
+    def _start_robot_coding(self) -> None:
+        """Start the robot animation in coding/generation mode."""
+        robot = self.query_one("#robot_animation", RobotAnimation)
+        progress = self.query_one("#robot_progress", RobotProgressBar)
+        robot.start_coding()
+        progress.start()
+
+    def _start_robot_fixing(self) -> None:
+        """Start the robot animation in fixing/debugging mode."""
+        robot = self.query_one("#robot_animation", RobotAnimation)
+        progress = self.query_one("#robot_progress", RobotProgressBar)
+        robot.start_fixing()
+        progress.start()
+
+    def _stop_robot(self) -> None:
+        """Stop and hide the robot animation."""
+        robot = self.query_one("#robot_animation", RobotAnimation)
+        progress = self.query_one("#robot_progress", RobotProgressBar)
+        robot.stop()
+        progress.stop()

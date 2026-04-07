@@ -221,6 +221,20 @@ class GameRunner:
                 "path":       path,
             }
 
+        # Basic validation for required Pygame elements
+        validation_error = self._validate_script(script)
+        if validation_error:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return {
+                "crashed":    True,
+                "error":      f"ValidationError: {validation_error}",
+                "returncode": 1,
+                "path":       path,
+            }
+
         proc = subprocess.Popen(
             [sys.executable, path],
             stdout=subprocess.PIPE,
@@ -265,6 +279,32 @@ class GameRunner:
             "returncode": returncode,
             "path": path,
         }
+
+    @staticmethod
+    def _validate_script(script: str) -> str | None:
+        """
+        Check script for basic Pygame requirements.
+        
+        Returns an error message if validation fails, None if okay.
+        """
+        lines = script.splitlines()
+        
+        # Check for required elements
+        has_init = any('pygame.init()' in line for line in lines)
+        has_display = any('pygame.display.set_mode' in line for line in lines)
+        has_loop = any(line.strip().startswith('while ') and 'running' in line for line in lines)
+        has_quit = any('pygame.quit()' in line for line in lines)
+        
+        if not has_init:
+            return "Script missing pygame.init()"
+        if not has_display:
+            return "Script missing pygame.display.set_mode()"
+        if not has_loop:
+            return "Script missing main game loop (while running:)"
+        if not has_quit:
+            return "Script missing pygame.quit()"
+        
+        return None
 
     @staticmethod
     def _write_temp(script: str) -> str:
