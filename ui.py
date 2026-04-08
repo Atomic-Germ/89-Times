@@ -566,6 +566,9 @@ class MainView(Vertical):
             os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
             # Also disable tqdm in mlx_lm explicitly just in case
             os.environ["TQDM_DISABLE"] = "1"
+            # Attempt to disable multiprocessing lock issues directly
+            os.environ["JOBLIB_MULTIPROCESSING"] = "0"
+            os.environ["OMP_NUM_THREADS"] = "1"
             
             with open(log_path, "a") as f: f.write(f"Emitting load model message...\n")
             self._thread_emit(f"> Loading model: {target_model}...")
