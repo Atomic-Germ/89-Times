@@ -490,23 +490,36 @@ class MainView(Vertical):
     def _run_lora_training(self, target_model: str, train_dir: str) -> None:
         """Execute mlx_lm.lora directly in Python without a subprocess."""
         import sys
+        import time
+        
+        # Open a debug log file immediately
+        log_path = os.path.expanduser("~/.retrotv/training_debug.log")
+        with open(log_path, "a") as f:
+            f.write(f"\n--- Starting _run_lora_training at {time.ctime()} ---\n")
+            f.write(f"Target model: {target_model}\n")
+            
         progress_bar = self.query_one("#robot_progress", RobotProgressBar)
         
         total_iters = 200
         
         try:
+            with open(log_path, "a") as f: f.write("Attempting to import mlx...\n")
             # We attempt to import mlx_lm here so it only loads if the user actually clicks Train.
             import mlx.core as mx
             import mlx_lm
             import mlx_lm.lora
             import mlx.optimizers as optim
             from mlx_lm.lora import load_dataset, linear_to_lora_layers
-        except ImportError:
+            with open(log_path, "a") as f: f.write("Imports successful.\n")
+        except ImportError as e:
+            with open(log_path, "a") as f: f.write(f"ImportError: {e}\n")
             self.app.call_from_thread(self._emit, "> ERROR: mlx_lm is not installed in this environment.")
             self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
             self.app.call_from_thread(self._stop_robot)
             return
         except Exception as e:
+            import traceback
+            with open(log_path, "a") as f: f.write(f"Fatal Import Error: {traceback.format_exc()}\n")
             self.app.call_from_thread(self._emit, f"> FATAL ERROR importing mlx_lm: {e}")
             self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
             self.app.call_from_thread(self._stop_robot)
@@ -549,15 +562,19 @@ class MainView(Vertical):
                 )
 
         try:
+            with open(log_path, "a") as f: f.write(f"Emitting load model message...\n")
             self.app.call_from_thread(self._emit, f"> Loading model: {target_model}...")
             
+            with open(log_path, "a") as f: f.write("Calling mlx_lm.load()...\n")
             # 1. Load the model and datasets
             model, tokenizer = mlx_lm.load(target_model)
+            with open(log_path, "a") as f: f.write("Model loaded. Calling load_dataset()...\n")
             
             train_set, valid_set, test_set = load_dataset(
                 custom_dataset=train_dir,
                 tokenizer=tokenizer,
             )
+            with open(log_path, "a") as f: f.write("Datasets loaded.\n")
             
             self.app.call_from_thread(self._emit, "> Injecting LoRA adapters...")
             # 2. Inject LoRA adapters into the last 16 layers
@@ -569,11 +586,13 @@ class MainView(Vertical):
                 if hasattr(l, "weight") and not hasattr(l, "bias"):
                     l.unfreeze()
                     
+            with open(log_path, "a") as f: f.write("Adapters injected and unfrozen.\n")
             # 3. Setup optimizer
             learning_rate = 1e-5
             optimizer = optim.Adam(learning_rate=learning_rate)
             
             self.app.call_from_thread(self._emit, "> Starting training loop...")
+            with open(log_path, "a") as f: f.write("Optimizer ready. Starting training loop...\n")
             
             # 4. Train!
             adapter_path = os.path.join(train_dir, "adapters_89times_custom")
@@ -601,6 +620,7 @@ class MainView(Vertical):
             # inside a thread started by _run_lora_training, we are safe here.
             try:
                 self.app.call_from_thread(self._emit, "> Preparing to call train_model...")
+                with open(log_path, "a") as f: f.write("Calling mlx_lm.lora.train_model()...\n")
                 # In newer versions of mlx_lm, the signature for train_model is:
                 # args, model, train_set, valid_set, training_callback
                 # adapter_path, adapter_file, lr, opt_class, optimizer_config, optimizer_name
@@ -618,11 +638,14 @@ class MainView(Vertical):
                     opt_class=optim.Adam,
                     optimizer_config={}
                 )
+                with open(log_path, "a") as f: f.write("train_model completed successfully.\n")
                 self.app.call_from_thread(self._emit, "> train_model finished successfully.")
             except Exception as mlx_e:
                 import traceback
+                err_str = traceback.format_exc()
+                with open(log_path, "a") as f: f.write(f"Exception inside train_model: {err_str}\n")
                 self.app.call_from_thread(self._emit, f"> MLX Exception in train_model: {mlx_e}")
-                for line in traceback.format_exc().splitlines()[-10:]:
+                for line in err_str.splitlines()[-10:]:
                     self.app.call_from_thread(self._emit, f"> {line}")
             
             self.app.call_from_thread(setattr, progress_bar, "progress", 1.0)
@@ -636,6 +659,7 @@ class MainView(Vertical):
         except Exception as e:
             import traceback
             err_msg = traceback.format_exc()
+            with open(log_path, "a") as f: f.write(f"Fatal Exception in _run_lora_training thread: {err_msg}\n")
             self.app.call_from_thread(self._emit, f"> ERROR running training: {e}")
             for line in err_msg.splitlines()[-10:]:
                 self.app.call_from_thread(self._emit, f"> {line}")
