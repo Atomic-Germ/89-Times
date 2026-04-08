@@ -506,6 +506,11 @@ class MainView(Vertical):
             self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
             self.app.call_from_thread(self._stop_robot)
             return
+        except Exception as e:
+            self.app.call_from_thread(self._emit, f"> FATAL ERROR importing mlx_lm: {e}")
+            self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
+            self.app.call_from_thread(self._stop_robot)
+            return
 
         class RetroTVCallback:
             """Custom callback to update the UI during MLX training."""
