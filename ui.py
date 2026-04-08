@@ -492,8 +492,8 @@ class MainView(Vertical):
         import sys
         import time
         
-        # Open a debug log file immediately
-        log_path = os.path.expanduser("~/.retrotv/training_debug.log")
+        # Open a debug log file immediately inside the training directory
+        log_path = os.path.join(train_dir, "training_debug.log")
         with open(log_path, "a") as f:
             f.write(f"\n--- Starting _run_lora_training at {time.ctime()} ---\n")
             f.write(f"Target model: {target_model}\n")
@@ -572,6 +572,7 @@ class MainView(Vertical):
             
             with open(log_path, "a") as f: f.write(f"Emitting load model message...\n")
             self._thread_emit(f"> Loading model: {target_model}...")
+            self._thread_emit(f"> (If this model is not cached, it is silently downloading ~5GB right now. Please wait...)")
             
             with open(log_path, "a") as f: f.write("Calling mlx_lm.load()...\n")
             # 1. Load the model and datasets
