@@ -513,14 +513,14 @@ class MainView(Vertical):
             with open(log_path, "a") as f: f.write("Imports successful.\n")
         except ImportError as e:
             with open(log_path, "a") as f: f.write(f"ImportError: {e}\n")
-            self.app.call_from_thread(self._emit, "> ERROR: mlx_lm is not installed in this environment.")
+            self._thread_emit( "> ERROR: mlx_lm is not installed in this environment.")
             self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
             self.app.call_from_thread(self._stop_robot)
             return
         except Exception as e:
             import traceback
             with open(log_path, "a") as f: f.write(f"Fatal Import Error: {traceback.format_exc()}\n")
-            self.app.call_from_thread(self._emit, f"> FATAL ERROR importing mlx_lm: {e}")
+            self._thread_emit( f"> FATAL ERROR importing mlx_lm: {e}")
             self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
             self.app.call_from_thread(self._stop_robot)
             return
@@ -550,20 +550,20 @@ class MainView(Vertical):
                 # Log milestone
                 if current_iter % 50 == 0:
                     self.ui.app.call_from_thread(
-                        self.ui._emit, 
+                        self.ui._thread_emit( 
                         f"> Iter {current_iter}: Train loss {loss:.3f}, Tokens/sec: {info.get('tokens_sec', 0):.1f}"
                     )
             
             def on_val_loss_report(self, info: dict):
                 val_loss = info.get('val_loss', 0.0)
                 self.ui.app.call_from_thread(
-                    self.ui._emit, 
+                    self.ui._thread_emit( 
                     f"> Val loss: {val_loss:.3f}"
                 )
 
         try:
             with open(log_path, "a") as f: f.write(f"Emitting load model message...\n")
-            self.app.call_from_thread(self._emit, f"> Loading model: {target_model}...")
+            self._thread_emit( f"> Loading model: {target_model}...")
             
             with open(log_path, "a") as f: f.write("Calling mlx_lm.load()...\n")
             # 1. Load the model and datasets
@@ -576,7 +576,7 @@ class MainView(Vertical):
             )
             with open(log_path, "a") as f: f.write("Datasets loaded.\n")
             
-            self.app.call_from_thread(self._emit, "> Injecting LoRA adapters...")
+            self._thread_emit( "> Injecting LoRA adapters...")
             # 2. Inject LoRA adapters into the last 16 layers
             linear_to_lora_layers(model, num_lora_layers=16)
             
@@ -591,7 +591,7 @@ class MainView(Vertical):
             learning_rate = 1e-5
             optimizer = optim.Adam(learning_rate=learning_rate)
             
-            self.app.call_from_thread(self._emit, "> Starting training loop...")
+            self._thread_emit( "> Starting training loop...")
             with open(log_path, "a") as f: f.write("Optimizer ready. Starting training loop...\n")
             
             # 4. Train!
@@ -619,7 +619,7 @@ class MainView(Vertical):
             # and could crash the Textual app if we aren't careful, but since we are
             # inside a thread started by _run_lora_training, we are safe here.
             try:
-                self.app.call_from_thread(self._emit, "> Preparing to call train_model...")
+                self._thread_emit( "> Preparing to call train_model...")
                 with open(log_path, "a") as f: f.write("Calling mlx_lm.lora.train_model()...\n")
                 # In newer versions of mlx_lm, the signature for train_model is:
                 # args, model, train_set, valid_set, training_callback
@@ -639,30 +639,30 @@ class MainView(Vertical):
                     optimizer_config={}
                 )
                 with open(log_path, "a") as f: f.write("train_model completed successfully.\n")
-                self.app.call_from_thread(self._emit, "> train_model finished successfully.")
+                self._thread_emit( "> train_model finished successfully.")
             except Exception as mlx_e:
                 import traceback
                 err_str = traceback.format_exc()
                 with open(log_path, "a") as f: f.write(f"Exception inside train_model: {err_str}\n")
-                self.app.call_from_thread(self._emit, f"> MLX Exception in train_model: {mlx_e}")
+                self._thread_emit( f"> MLX Exception in train_model: {mlx_e}")
                 for line in err_str.splitlines()[-10:]:
-                    self.app.call_from_thread(self._emit, f"> {line}")
+                    self._thread_emit( f"> {line}")
             
             self.app.call_from_thread(setattr, progress_bar, "progress", 1.0)
-            self.app.call_from_thread(self._emit, "> Training complete! Adapters saved to:")
-            self.app.call_from_thread(self._emit, f">   {adapter_path}")
-            self.app.call_from_thread(self._emit, "> ")
-            self.app.call_from_thread(self._emit, "> To fuse into a standalone model, open a regular terminal and run:")
-            self.app.call_from_thread(self._emit, f">   mlx_lm.fuse --model {target_model} --adapter-path {adapter_path} --save-path ~/.retrotv/models/89times-custom")
+            self._thread_emit( "> Training complete! Adapters saved to:")
+            self._thread_emit( f">   {adapter_path}")
+            self._thread_emit( "> ")
+            self._thread_emit( "> To fuse into a standalone model, open a regular terminal and run:")
+            self._thread_emit( f">   mlx_lm.fuse --model {target_model} --adapter-path {adapter_path} --save-path ~/.retrotv/models/89times-custom")
             self.app.call_from_thread(self.update_status, "◼ TRAINING COMPLETE")
             
         except Exception as e:
             import traceback
             err_msg = traceback.format_exc()
             with open(log_path, "a") as f: f.write(f"Fatal Exception in _run_lora_training thread: {err_msg}\n")
-            self.app.call_from_thread(self._emit, f"> ERROR running training: {e}")
+            self._thread_emit( f"> ERROR running training: {e}")
             for line in err_msg.splitlines()[-10:]:
-                self.app.call_from_thread(self._emit, f"> {line}")
+                self._thread_emit( f"> {line}")
             self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
             
         self.app.call_from_thread(self._stop_robot)
@@ -705,10 +705,15 @@ class MainView(Vertical):
     # ------------------------------------------------------------------ #
 
     def _emit(self, text: str) -> None:
-        """Thread-safe: append *text* to the output view."""
-        self.app.call_from_thread(
-            self.query_one("#output_view", OutputView).add_output, text
-        )
+        """Helper to append to the output area. MUST NOT BE CALLED FROM THREADS DIRECTLY!"""
+        self.query_one("#output_view", OutputView).add_output(text)
+
+    def _thread_emit(self, text: str) -> None:
+        """Helper to append to the output area safely from a background thread."""
+        try:
+            self._thread_emit( text)
+        except RuntimeError:
+            pass # Ignore if app is shutting down
 
     def update_status(self, status: str) -> None:
         self.query_one("#status_bar", StatusBar).update(status)
