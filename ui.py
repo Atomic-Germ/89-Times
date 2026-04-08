@@ -564,6 +564,8 @@ class MainView(Vertical):
             # Force huggingface_hub to disable TQDM globally in this environment
             # TQDM uses python multiprocessing locks which crash inside textual's thread pool on Mac
             os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+            # Also disable tqdm in mlx_lm explicitly just in case
+            os.environ["TQDM_DISABLE"] = "1"
             
             with open(log_path, "a") as f: f.write(f"Emitting load model message...\n")
             self._thread_emit(f"> Loading model: {target_model}...")
