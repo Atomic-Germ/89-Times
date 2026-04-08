@@ -591,18 +591,34 @@ class MainView(Vertical):
             
             args = DummyArgs()
             
-            mlx_lm.lora.train_model(
-                args=args,
-                model=model,
-                train_set=train_set,
-                valid_set=valid_set,
-                training_callback=RetroTVCallback(self, progress_bar, total_iters),
-                adapter_path=adapter_path,
-                lr=args.learning_rate,
-                opt_class=optim.Adam,
-                optimizer_config={},
-                adapter_file="adapters.safetensors"
-            )
+            # Use threading because running MLX training natively blocks the event loop
+            # and could crash the Textual app if we aren't careful, but since we are
+            # inside a thread started by _run_lora_training, we are safe here.
+            try:
+                self.app.call_from_thread(self._emit, "> Preparing to call train_model...")
+                # In newer versions of mlx_lm, the signature for train_model is:
+                # args, model, train_set, valid_set, training_callback
+                # adapter_path, adapter_file, lr, opt_class, optimizer_config, optimizer_name
+                import mlx.optimizers as optim
+                
+                mlx_lm.lora.train_model(
+                    args=args,
+                    model=model,
+                    train_set=train_set,
+                    valid_set=valid_set,
+                    training_callback=RetroTVCallback(self, progress_bar, total_iters),
+                    adapter_path=adapter_path,
+                    adapter_file="adapters.safetensors",
+                    lr=args.learning_rate,
+                    opt_class=optim.Adam,
+                    optimizer_config={}
+                )
+                self.app.call_from_thread(self._emit, "> train_model finished successfully.")
+            except Exception as mlx_e:
+                import traceback
+                self.app.call_from_thread(self._emit, f"> MLX Exception in train_model: {mlx_e}")
+                for line in traceback.format_exc().splitlines()[-10:]:
+                    self.app.call_from_thread(self._emit, f"> {line}")
             
             self.app.call_from_thread(setattr, progress_bar, "progress", 1.0)
             self.app.call_from_thread(self._emit, "> Training complete! Adapters saved to:")
