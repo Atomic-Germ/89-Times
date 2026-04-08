@@ -720,7 +720,7 @@ class MainView(Vertical):
     def _thread_emit(self, text: str) -> None:
         """Helper to append to the output area safely from a background thread."""
         try:
-            self._thread_emit( text)
+            self.app.call_from_thread(self._emit, text)
         except RuntimeError:
             pass # Ignore if app is shutting down
 
