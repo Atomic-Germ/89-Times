@@ -365,7 +365,7 @@ class MainView(Vertical):
         """Step 1 — ask the LLM for a script (streaming), then hand off to the debug loop."""
         from config import load_config
         client = BackendClient()
-        self._emit("> Waiting for LLM…")
+        self._thread_emit("> Waiting for LLM…")
 
         def on_status(stage: str) -> None:
             self.app.call_from_thread(
@@ -390,11 +390,11 @@ class MainView(Vertical):
             self.app.call_from_thread(
                 self.update_status, "◼ ERROR: generation failed"
             )
-            self._emit(f"> ERROR: backend returned no script for '{game_name}'.")
+            self._thread_emit(f"> ERROR: backend returned no script for '{game_name}'.")
             return
 
         line_count = len(script.splitlines())
-        self._emit(f"> Script received ({line_count} lines). Saving to library…")
+        self._thread_emit(f"> Script received ({line_count} lines). Saving to library…")
         self._library.save_game(game_name, script)
 
         # Step 2 — run with crash detection + retry loop
