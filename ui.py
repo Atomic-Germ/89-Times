@@ -549,15 +549,13 @@ class MainView(Vertical):
                 
                 # Log milestone
                 if current_iter % 50 == 0:
-                    self.ui.app.call_from_thread(
-                        self.ui._thread_emit( 
+                    self.ui._thread_emit(
                         f"> Iter {current_iter}: Train loss {loss:.3f}, Tokens/sec: {info.get('tokens_sec', 0):.1f}"
                     )
             
             def on_val_loss_report(self, info: dict):
                 val_loss = info.get('val_loss', 0.0)
-                self.ui.app.call_from_thread(
-                    self.ui._thread_emit( 
+                self.ui._thread_emit(
                     f"> Val loss: {val_loss:.3f}"
                 )
 
