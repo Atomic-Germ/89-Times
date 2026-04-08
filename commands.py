@@ -21,6 +21,9 @@ HELP_TEXT: dict[str, str] = {
     "dataset add <name>":                  "Add a saved game to the dataset",
     "dataset remove <id>":                 "Remove a dataset entry by ID",
     "dataset train":                       "Train a LoRA adapter on your dataset",
+    "dataset train status":                "Show current / last training status",
+    "dataset train logs":                  "Tail the current / last training log",
+    "dataset train stop":                  "Stop the active LoRA training run",
     "config":                              "Show current configuration",
     "help":                                "Show this help text",
 }

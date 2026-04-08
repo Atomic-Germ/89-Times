@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
-import threading
 import re
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
@@ -15,6 +21,7 @@ from commands import HELP_TEXT, CommandHistory
 from dataset_manager import DatasetManager
 from game_runner import GameRunner
 from library import GameLibrary
+from training_support import parse_training_event_line
 
 _DIFFICULTIES = {"easy", "medium", "hard"}
 _GENERATE_VERBS = re.compile(
@@ -31,6 +38,33 @@ class OutputView(VerticalScroll):
         self.mount(Label(text))
 
 
+@dataclass
+class TrainingSession:
+    target_model: str
+    run_dir: str
+    log_path: str
+    events_path: str
+    status_path: str
+    started_at: float
+    total_iters: int = 200
+    stage: str = "queued"
+    stage_message: str = "Queued"
+    current_iter: int = 0
+    train_loss: float | None = None
+    val_loss: float | None = None
+    active: bool = True
+    completed: bool = False
+    failed: bool = False
+    stop_requested: bool = False
+    exit_code: int | None = None
+    adapter_path: str | None = None
+    last_error: str | None = None
+    last_output_at: float = field(default_factory=time.monotonic)
+    last_watchdog_emit_at: float = 0.0
+    process: subprocess.Popen[str] | None = field(default=None, repr=False)
+    error_tail: list[str] = field(default_factory=list)
+
+
 class MainView(Vertical):
 
     def __init__(self, **kwargs) -> None:
@@ -38,6 +72,8 @@ class MainView(Vertical):
         self._history = CommandHistory()
         self._library = GameLibrary()
         self._dataset = DatasetManager()
+        self._training_lock = threading.Lock()
+        self._training_session: TrainingSession | None = None
         # Set when the debug loop hits max_retries and a fallback model is available.
         # Holds (last_script, game_name, last_error) while we wait for the user
         # to type 'fallback' or 'give up'.
@@ -115,7 +151,8 @@ class MainView(Vertical):
 
         # ── dataset list ──────────────────────────────────────────────
         if lower == "dataset list":
-            entries = self._dataset.get_entries()
+            load_result = self._dataset.load_entries()
+            entries = load_result.entries
             if not entries:
                 output.add_output("> Local dataset is empty. Successful games will be added here automatically.")
             else:
@@ -123,16 +160,20 @@ class MainView(Vertical):
                 output.add_output("  │ ID   │ PROMPT                                                 │")
                 output.add_output("  ├──────┼────────────────────────────────────────────────────────┤")
                 for idx, entry in enumerate(entries):
-                    # Find the user prompt
                     prompt = ""
                     for msg in entry.get("messages", []):
                         if msg.get("role") == "user":
                             prompt = msg.get("content", "")
                             break
-                    # Truncate
                     prompt = prompt.replace("\n", " ")[:50]
                     output.add_output(f"  │ {idx:<4} │ {prompt:<54} │")
                 output.add_output("  └──────┴────────────────────────────────────────────────────────┘")
+            if load_result.errors:
+                output.add_output(
+                    f"> WARNING: Skipped {len(load_result.errors)} invalid dataset line(s)."
+                )
+                for err in load_result.errors[:3]:
+                    output.add_output(f">   {err}")
             return
 
         # ── dataset remove <id> ─────────────────────────────────────────
@@ -153,52 +194,105 @@ class MainView(Vertical):
             if not script:
                 output.add_output(f"> ERROR: No saved game named '{name}' found in library.")
             else:
-                # Add with a generic prompt since we don't know the exact original
                 self._dataset.add_entry(f"Create {name}", script)
                 output.add_output(f"> Added '{name}' from the library into the local dataset.")
             return
 
+        # ── dataset train status ────────────────────────────────────────
+        if lower == "dataset train status":
+            for line in self._format_training_status_lines():
+                output.add_output(line)
+            return
+
+        # ── dataset train logs ──────────────────────────────────────────
+        if lower == "dataset train logs":
+            log_path = self._resolve_training_log_path()
+            if not log_path or not os.path.exists(log_path):
+                output.add_output("> No training log found yet. Start training with 'dataset train'.")
+                return
+            output.add_output(f"> Training log tail: {log_path}")
+            for line in self._tail_file(log_path, 20):
+                output.add_output(f">   {line}")
+            return
+
+        # ── dataset train stop ──────────────────────────────────────────
+        if lower == "dataset train stop":
+            if self._stop_active_training():
+                output.add_output("> Sent stop signal to the active training process. Waiting for it to exit...")
+            else:
+                output.add_output("> No active training run to stop.")
+            return
+
         # ── dataset train ───────────────────────────────────────────────
         if lower == "dataset train":
-            entries = self._dataset.get_entries()
-            if len(entries) < 2:
-                output.add_output(f"> ERROR: You need at least 2 successful games in your dataset to train.")
-                output.add_output(f"> Currently you have {len(entries)}.")
+            active_session = self._get_active_training_session()
+            if active_session is not None:
+                output.add_output("> ERROR: A training run is already active.")
+                output.add_output("> Use 'dataset train status' or 'dataset train stop'.")
                 return
 
-            import subprocess
             from config import load_config
             cfg = load_config()
             target_model = cfg.model
-            
-            output.add_output("> Preparing dataset splits (train.jsonl / valid.jsonl)...")
-            train_dir = os.path.expanduser("~/.retrotv/training")
-            
-            if not self._dataset.prepare_training_data(train_dir):
-                output.add_output("> ERROR: Failed to prepare dataset files.")
+            run_dir = self._make_training_run_dir()
+            train_dir = str(run_dir)
+            prep = self._dataset.prepare_training_data(train_dir)
+
+            if not prep.success:
+                output.add_output("> ERROR: Failed to prepare dataset files for training.")
+                for line in prep.errors:
+                    output.add_output(f">   {line}")
+                for line in prep.warnings:
+                    output.add_output(f"> WARNING: {line}")
                 return
-                
+
+            log_path = os.path.join(train_dir, "training_debug.log")
+            events_path = os.path.join(train_dir, "training_events.jsonl")
+            status_path = os.path.join(train_dir, "status.json")
+            session = TrainingSession(
+                target_model=target_model,
+                run_dir=train_dir,
+                log_path=log_path,
+                events_path=events_path,
+                status_path=status_path,
+                started_at=time.time(),
+            )
+            self._set_training_session(session)
+            self._persist_training_session(session)
+
+            output.add_output("> Preparing dataset splits (train.jsonl / valid.jsonl)...")
+            output.add_output(f"> Training run directory: {train_dir}")
+            output.add_output(f"> Dataset ready: train={prep.train_examples} | valid={prep.validation_examples}")
+            if prep.metadata_path:
+                output.add_output(f"> Dataset prep metadata: {prep.metadata_path}")
+            for line in prep.warnings:
+                output.add_output(f"> WARNING: {line}")
             output.add_output(f"> Starting MLX LoRA training on '{target_model}'.")
-            output.add_output(f"> Using {len(entries)} total games. Check the terminal window where you ran 89-Times for verbose output.")
-            
-            self.update_status(f"◼ TRAINING: {target_model}…")
+            output.add_output("> Live status will appear here. Use 'dataset train status' or 'dataset train logs' anytime.")
+
+            self.update_status(f"◼ TRAINING: queued — {target_model}")
             self._start_robot_coding()
-            
+
             threading.Thread(
                 target=self._run_lora_training,
-                args=(target_model, train_dir),
+                args=(session,),
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._training_watchdog,
+                args=(session,),
                 daemon=True,
             ).start()
             return
 
         # ── help ──────────────────────────────────────────────────────
         if lower == "help":
-            output.add_output("  ┌────────────────────────────────────────────────────────┐")
-            output.add_output("  │                     SYSTEM MANUAL                      │")
-            output.add_output("  ├───────────────────────────────┬────────────────────────┤")
+            output.add_output("  ┌─────────────────────────────────────────────────────────────────┐")
+            output.add_output("  │                          SYSTEM MANUAL                          │")
+            output.add_output("  ├───────────────────────────────────────┬─────────────────────────┤")
             for cmd, desc in HELP_TEXT.items():
-                output.add_output(f"  │ {cmd:<29} │ {desc:<22} │")
-            output.add_output("  └───────────────────────────────┴────────────────────────┘")
+                output.add_output(f"  │ {cmd:<37} │ {desc:<23} │")
+            output.add_output("  └───────────────────────────────────────┴─────────────────────────┘")
             return
 
         # ── list ──────────────────────────────────────────────────────
@@ -487,194 +581,449 @@ class MainView(Vertical):
             )
             output.add_output(">   or    give up   to stop.")
 
-    def _run_lora_training(self, target_model: str, train_dir: str) -> None:
-        """Execute mlx_lm.lora directly in Python without a subprocess."""
-        import sys
-        import time
-        
-        # Open a debug log file immediately inside the training directory
-        log_path = os.path.join(train_dir, "training_debug.log")
-        with open(log_path, "a") as f:
-            f.write(f"\n--- Starting _run_lora_training at {time.ctime()} ---\n")
-            f.write(f"Target model: {target_model}\n")
-            
-        progress_bar = self.query_one("#robot_progress", RobotProgressBar)
-        
-        total_iters = 200
-        
-        try:
-            with open(log_path, "a") as f: f.write("Attempting to import mlx...\n")
-            # We attempt to import mlx_lm here so it only loads if the user actually clicks Train.
-            import mlx.core as mx
-            import mlx_lm
-            import mlx_lm.lora
-            import mlx.optimizers as optim
-            from mlx_lm.lora import load_dataset, linear_to_lora_layers
-            with open(log_path, "a") as f: f.write("Imports successful.\n")
-        except ImportError as e:
-            with open(log_path, "a") as f: f.write(f"ImportError: {e}\n")
-            self._thread_emit( "> ERROR: mlx_lm is not installed in this environment.")
-            self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
-            self.app.call_from_thread(self._stop_robot)
-            return
-        except Exception as e:
-            import traceback
-            with open(log_path, "a") as f: f.write(f"Fatal Import Error: {traceback.format_exc()}\n")
-            self._thread_emit( f"> FATAL ERROR importing mlx_lm: {e}")
-            self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
-            self.app.call_from_thread(self._stop_robot)
-            return
+    def _get_active_training_session(self) -> TrainingSession | None:
+        with self._training_lock:
+            if self._training_session is not None and self._training_session.active:
+                return self._training_session
+        return None
 
-        class RetroTVCallback:
-            """Custom callback to update the UI during MLX training."""
-            def __init__(self, ui, pbar, total):
-                self.ui = ui
-                self.pbar = pbar
-                self.total = total
-                
-            def on_train_loss_report(self, info: dict):
-                # info has: 'iteration', 'train_loss', 'learning_rate', 'tokens_sec', 'trained_tokens'
-                current_iter = info.get('iteration', 0)
-                loss = info.get('train_loss', 0.0)
-                
-                # Update visual progress
-                prog = min(1.0, current_iter / self.total)
-                self.ui.app.call_from_thread(setattr, self.pbar, "progress", prog)
-                
-                # Update Status bar
-                self.ui.app.call_from_thread(
-                    self.ui.update_status, 
-                    f"◼ TRAINING: {current_iter}/{self.total}  |  LOSS: {loss:.3f}"
-                )
-                
-                # Log milestone
-                if current_iter % 50 == 0:
-                    self.ui._thread_emit(
-                        f"> Iter {current_iter}: Train loss {loss:.3f}, Tokens/sec: {info.get('tokens_sec', 0):.1f}"
-                    )
-            
-            def on_val_loss_report(self, info: dict):
-                val_loss = info.get('val_loss', 0.0)
-                self.ui._thread_emit(
-                    f"> Val loss: {val_loss:.3f}"
-                )
+    def _set_training_session(self, session: TrainingSession | None) -> None:
+        with self._training_lock:
+            self._training_session = session
 
+    def _persist_training_session(self, session: TrainingSession) -> None:
+        snapshot = {
+            "target_model": session.target_model,
+            "run_dir": session.run_dir,
+            "log_path": session.log_path,
+            "events_path": session.events_path,
+            "status_path": session.status_path,
+            "started_at": session.started_at,
+            "updated_at": time.time(),
+            "total_iters": session.total_iters,
+            "stage": session.stage,
+            "stage_message": session.stage_message,
+            "current_iter": session.current_iter,
+            "train_loss": session.train_loss,
+            "val_loss": session.val_loss,
+            "active": session.active,
+            "completed": session.completed,
+            "failed": session.failed,
+            "stop_requested": session.stop_requested,
+            "exit_code": session.exit_code,
+            "adapter_path": session.adapter_path,
+            "last_error": session.last_error,
+        }
         try:
-            import os
-            # Force huggingface_hub to disable TQDM globally in this environment
-            # TQDM uses python multiprocessing locks which crash inside textual's thread pool on Mac
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-            # Also disable tqdm in mlx_lm explicitly just in case
-            os.environ["TQDM_DISABLE"] = "1"
-            # Attempt to disable multiprocessing lock issues directly
-            os.environ["JOBLIB_MULTIPROCESSING"] = "0"
-            os.environ["OMP_NUM_THREADS"] = "1"
-            
-            with open(log_path, "a") as f: f.write(f"Emitting load model message...\n")
-            self._thread_emit(f"> Loading model: {target_model}...")
-            self._thread_emit(f"> (If this model is not cached, it is silently downloading ~5GB right now. Please wait...)")
-            
-            with open(log_path, "a") as f: f.write("Calling mlx_lm.load()...\n")
-            # 1. Load the model and datasets
-            model, tokenizer = mlx_lm.load(target_model)
-            with open(log_path, "a") as f: f.write("Model loaded. Calling load_dataset()...\n")
-            
-            train_set, valid_set, test_set = load_dataset(
-                custom_dataset=train_dir,
-                tokenizer=tokenizer,
+            Path(session.status_path).write_text(
+                json.dumps(snapshot, indent=2),
+                encoding="utf-8",
             )
-            with open(log_path, "a") as f: f.write("Datasets loaded.\n")
-            
-            self._thread_emit( "> Injecting LoRA adapters...")
-            # 2. Inject LoRA adapters into the last 16 layers
-            linear_to_lora_layers(model, num_lora_layers=16)
-            
-            # Freeze the main model parameters, only train LoRA
-            model.freeze()
-            for l in model.leaf_modules().values():
-                if hasattr(l, "weight") and not hasattr(l, "bias"):
-                    l.unfreeze()
-                    
-            with open(log_path, "a") as f: f.write("Adapters injected and unfrozen.\n")
-            # 3. Setup optimizer
-            learning_rate = 1e-5
-            optimizer = optim.Adam(learning_rate=learning_rate)
-            
-            self._thread_emit( "> Starting training loop...")
-            with open(log_path, "a") as f: f.write("Optimizer ready. Starting training loop...\n")
-            
-            # 4. Train!
-            adapter_path = os.path.join(train_dir, "adapters_89times_custom")
-            
-            # Create dummy args class
-            class DummyArgs:
-                def __init__(self):
-                    self.batch_size = 1
-                    self.iters = total_iters
-                    self.steps_per_report = 10
-                    self.steps_per_eval = 100
-                    self.val_batches = 10
-                    self.max_seq_length = 2048
-                    self.grad_checkpoint = False
-                    self.save_every = 100
-                    self.resume_adapter_file = None
-                    self.learning_rate = 1e-5
-                    self.adapter_path = adapter_path
-                    self.grad_accumulation_steps = 1
-            
-            args = DummyArgs()
-            
-            # Use threading because running MLX training natively blocks the event loop
-            # and could crash the Textual app if we aren't careful, but since we are
-            # inside a thread started by _run_lora_training, we are safe here.
+        except Exception:
+            pass
+
+    def _make_training_run_dir(self) -> Path:
+        root = Path.home() / ".retrotv" / "training" / "runs"
+        root.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for idx in range(100):
+            suffix = "" if idx == 0 else f"-{idx:02d}"
+            candidate = root / f"run-{stamp}{suffix}"
+            if not candidate.exists():
+                candidate.mkdir(parents=True, exist_ok=False)
+                return candidate
+        fallback = root / f"run-{stamp}-{int(time.time())}"
+        fallback.mkdir(parents=True, exist_ok=False)
+        return fallback
+
+    def _latest_training_status_path(self) -> Path | None:
+        root = Path.home() / ".retrotv" / "training" / "runs"
+        if not root.exists():
+            return None
+        status_files = sorted(
+            root.glob("run-*/status.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        return status_files[0] if status_files else None
+
+    def _load_latest_training_snapshot(self) -> dict | None:
+        active = self._get_active_training_session()
+        if active is not None:
             try:
-                self._thread_emit( "> Preparing to call train_model...")
-                with open(log_path, "a") as f: f.write("Calling mlx_lm.lora.train_model()...\n")
-                # In newer versions of mlx_lm, the signature for train_model is:
-                # args, model, train_set, valid_set, training_callback
-                # adapter_path, adapter_file, lr, opt_class, optimizer_config, optimizer_name
-                import mlx.optimizers as optim
-                
-                mlx_lm.lora.train_model(
-                    args=args,
-                    model=model,
-                    train_set=train_set,
-                    valid_set=valid_set,
-                    training_callback=RetroTVCallback(self, progress_bar, total_iters),
-                    adapter_path=adapter_path,
-                    adapter_file="adapters.safetensors",
-                    lr=args.learning_rate,
-                    opt_class=optim.Adam,
-                    optimizer_config={}
-                )
-                with open(log_path, "a") as f: f.write("train_model completed successfully.\n")
-                self._thread_emit( "> train_model finished successfully.")
-            except Exception as mlx_e:
-                import traceback
-                err_str = traceback.format_exc()
-                with open(log_path, "a") as f: f.write(f"Exception inside train_model: {err_str}\n")
-                self._thread_emit( f"> MLX Exception in train_model: {mlx_e}")
-                for line in err_str.splitlines()[-10:]:
-                    self._thread_emit( f"> {line}")
-            
-            self.app.call_from_thread(setattr, progress_bar, "progress", 1.0)
-            self._thread_emit( "> Training complete! Adapters saved to:")
-            self._thread_emit( f">   {adapter_path}")
-            self._thread_emit( "> ")
-            self._thread_emit( "> To fuse into a standalone model, open a regular terminal and run:")
-            self._thread_emit( f">   mlx_lm.fuse --model {target_model} --adapter-path {adapter_path} --save-path ~/.retrotv/models/89times-custom")
-            self.app.call_from_thread(self.update_status, "◼ TRAINING COMPLETE")
-            
+                if Path(active.status_path).exists():
+                    return json.loads(Path(active.status_path).read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        status_path = self._latest_training_status_path()
+        if status_path is None:
+            return None
+        try:
+            return json.loads(status_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _resolve_training_log_path(self) -> str | None:
+        active = self._get_active_training_session()
+        if active is not None:
+            return active.log_path
+        snapshot = self._load_latest_training_snapshot()
+        if snapshot is None:
+            return None
+        return snapshot.get("log_path")
+
+    def _format_training_status_lines(self) -> list[str]:
+        snapshot = self._load_latest_training_snapshot()
+        if snapshot is None:
+            return ["> No training run found."]
+
+        if snapshot.get("completed"):
+            state = "COMPLETE"
+        elif snapshot.get("failed"):
+            state = "FAILED"
+        elif snapshot.get("stop_requested") and not snapshot.get("active"):
+            state = "STOPPED"
+        elif snapshot.get("active"):
+            state = "RUNNING"
+        else:
+            state = "IDLE"
+
+        current_iter = int(snapshot.get("current_iter") or 0)
+        total_iters = int(snapshot.get("total_iters") or 0)
+        percent = (current_iter / total_iters * 100.0) if total_iters else 0.0
+        started_at = snapshot.get("started_at")
+        started_label = (
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started_at))
+            if started_at
+            else "unknown"
+        )
+
+        lines = [f"> Training status: {state}"]
+        lines.append(f">   model      = {snapshot.get('target_model', 'unknown')}")
+        lines.append(f">   stage      = {snapshot.get('stage_message') or snapshot.get('stage', 'unknown')}")
+        lines.append(f">   progress   = {current_iter}/{total_iters} ({percent:.1f}%)")
+        if snapshot.get("train_loss") is not None:
+            lines.append(f">   train_loss = {snapshot['train_loss']:.3f}")
+        if snapshot.get("val_loss") is not None:
+            lines.append(f">   val_loss   = {snapshot['val_loss']:.3f}")
+        lines.append(f">   started    = {started_label}")
+        lines.append(f">   run_dir    = {snapshot.get('run_dir', 'unknown')}")
+        lines.append(f">   log_path   = {snapshot.get('log_path', 'unknown')}")
+        if snapshot.get("adapter_path"):
+            lines.append(f">   adapter    = {snapshot['adapter_path']}")
+        if snapshot.get("exit_code") is not None:
+            lines.append(f">   exit_code  = {snapshot['exit_code']}")
+        if snapshot.get("last_error"):
+            lines.append(f">   last_error = {snapshot['last_error']}")
+        return lines
+
+    def _tail_file(self, path: str, lines: int = 20) -> list[str]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read().splitlines()
+            return content[-lines:] if content else ["<log file is empty>"]
         except Exception as e:
-            import traceback
-            err_msg = traceback.format_exc()
-            with open(log_path, "a") as f: f.write(f"Fatal Exception in _run_lora_training thread: {err_msg}\n")
-            self._thread_emit( f"> ERROR running training: {e}")
-            for line in err_msg.splitlines()[-10:]:
-                self._thread_emit( f"> {line}")
-            self.app.call_from_thread(self.update_status, "◼ TRAINING FAILED")
-            
-        self.app.call_from_thread(self._stop_robot)
+            return [f"<could not read log: {e}>"]
+
+    def _stop_active_training(self) -> bool:
+        with self._training_lock:
+            session = self._training_session
+            if session is None or not session.active or session.process is None:
+                return False
+            session.stop_requested = True
+            session.stage = "stopping"
+            session.stage_message = "Stop requested by user"
+            self._persist_training_session(session)
+            proc = session.process
+        try:
+            proc.terminate()
+            return True
+        except Exception:
+            return False
+
+    def _append_training_log(self, path: str, text: str) -> None:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(text)
+                if not text.endswith("\n"):
+                    f.write("\n")
+        except Exception:
+            pass
+
+    def _append_training_event(self, path: str, event: dict) -> None:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event) + "\n")
+        except Exception:
+            pass
+
+    def _record_training_tail(self, session: TrainingSession, line: str) -> None:
+        if not line:
+            return
+        session.error_tail.append(line)
+        if len(session.error_tail) > 25:
+            session.error_tail = session.error_tail[-25:]
+
+    def _build_training_status_text(self, session: TrainingSession) -> str:
+        if session.completed:
+            return "◼ TRAINING COMPLETE"
+        if session.failed:
+            return "◼ TRAINING FAILED"
+        if session.stop_requested and not session.active:
+            return "◼ TRAINING STOPPED"
+        if session.current_iter:
+            loss_label = f" | LOSS: {session.train_loss:.3f}" if session.train_loss is not None else ""
+            return f"◼ TRAINING: {session.current_iter}/{session.total_iters}{loss_label}"
+        return f"◼ TRAINING: {session.stage_message}"
+
+    def _handle_training_event(self, session: TrainingSession, event: dict) -> None:
+        event_type = event.get("event")
+        session.last_output_at = time.monotonic()
+        self._append_training_event(session.events_path, event)
+
+        if event_type == "status":
+            session.stage = str(event.get("stage", session.stage))
+            session.stage_message = str(event.get("message", session.stage_message))
+            self._persist_training_session(session)
+            self._append_training_log(session.log_path, f"[status] {session.stage_message}")
+            self._thread_emit(f"> {session.stage_message}")
+            self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+            return
+
+        if event_type == "dataset_ready":
+            msg = (
+                f"Dataset loaded: train={event.get('train_examples', 0)} | "
+                f"valid={event.get('validation_examples', 0)}"
+            )
+            self._append_training_log(session.log_path, f"[status] {msg}")
+            self._thread_emit(f"> {msg}")
+            return
+
+        if event_type == "train_progress":
+            session.stage = "training"
+            session.stage_message = "Training LoRA adapter..."
+            session.current_iter = int(event.get("iteration") or 0)
+            session.total_iters = int(event.get("total_iters") or session.total_iters)
+            train_loss = event.get("train_loss")
+            session.train_loss = float(train_loss) if train_loss is not None else None
+            self._persist_training_session(session)
+            progress = min(1.0, session.current_iter / max(1, session.total_iters))
+            self.app.call_from_thread(self._set_robot_progress, progress)
+            tokens_sec = event.get("tokens_per_second")
+            peak_mem = event.get("peak_memory")
+            extras = []
+            if tokens_sec is not None:
+                extras.append(f"tok/s {tokens_sec:.1f}")
+            if peak_mem is not None:
+                extras.append(f"mem {peak_mem:.2f} GB")
+            extra_label = f"  ({', '.join(extras)})" if extras else ""
+            loss_label = f"{session.train_loss:.3f}" if session.train_loss is not None else "n/a"
+            progress_msg = f"Iter {session.current_iter}/{session.total_iters}: loss {loss_label}{extra_label}"
+            self._append_training_log(session.log_path, f"[train] {progress_msg}")
+            self._thread_emit(f"> {progress_msg}")
+            self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+            return
+
+        if event_type == "val_progress":
+            val_loss = event.get("val_loss")
+            session.val_loss = float(val_loss) if val_loss is not None else None
+            self._persist_training_session(session)
+            val_label = f"{session.val_loss:.3f}" if session.val_loss is not None else "n/a"
+            msg = f"Validation @ {event.get('iteration', 0)}/{session.total_iters}: loss {val_label}"
+            self._append_training_log(session.log_path, f"[val] {msg}")
+            self._thread_emit(f"> {msg}")
+            return
+
+        if event_type == "heartbeat":
+            msg = f"Still working: {event.get('message', session.stage_message)} ({event.get('elapsed_seconds', 0)}s elapsed)"
+            self._append_training_log(session.log_path, f"[heartbeat] {msg}")
+            self._thread_emit(f"> {msg}")
+            return
+
+        if event_type == "complete":
+            session.stage = "complete"
+            session.stage_message = "Training completed successfully"
+            session.current_iter = int(event.get("total_iters") or session.total_iters)
+            session.total_iters = int(event.get("total_iters") or session.total_iters)
+            session.adapter_path = event.get("adapter_path")
+            session.completed = True
+            session.exit_code = 0
+            self._persist_training_session(session)
+            self._append_training_log(session.log_path, f"[complete] Adapters saved to {session.adapter_path}")
+            self.app.call_from_thread(self._set_robot_progress, 1.0)
+            self._thread_emit("> Training complete! Adapters saved to:")
+            self._thread_emit(f">   {session.adapter_path}")
+            self._thread_emit("> To fuse into a standalone model, run:")
+            self._thread_emit(
+                f">   mlx_lm.fuse --model {session.target_model} --adapter-path {session.adapter_path} --save-path ~/.retrotv/models/89times-custom"
+            )
+            self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+            return
+
+        if event_type == "error":
+            session.stage = str(event.get("stage", "failed"))
+            session.stage_message = f"Training failed during {session.stage}"
+            session.last_error = str(event.get("message", "Unknown training error"))
+            session.failed = True
+            self._persist_training_session(session)
+            self._append_training_log(session.log_path, f"[error] {session.last_error}")
+            self._thread_emit(f"> ERROR: {session.last_error}")
+            traceback_text = str(event.get("traceback", ""))
+            for line in traceback_text.splitlines()[-10:]:
+                self._append_training_log(session.log_path, f"[traceback] {line}")
+                self._thread_emit(f">   {line}")
+                self._record_training_tail(session, line)
+            self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+            return
+
+    def _run_lora_training(self, session: TrainingSession) -> None:
+        """Run LoRA training inside an isolated subprocess and stream status back into the UI."""
+        helper_path = Path(__file__).with_name("mlx_lora_train_subprocess.py")
+        adapter_path = os.path.join(session.run_dir, "adapters_89times_custom")
+        cmd = [
+            sys.executable,
+            str(helper_path),
+            "--model", session.target_model,
+            "--train-dir", session.run_dir,
+            "--adapter-path", adapter_path,
+            "--iters", str(session.total_iters),
+            "--batch-size", "1",
+            "--num-layers", "16",
+            "--learning-rate", "1e-5",
+            "--steps-per-report", "10",
+            "--steps-per-eval", "100",
+            "--val-batches", "10",
+            "--max-seq-length", "2048",
+            "--save-every", "100",
+        ]
+
+        self._append_training_log(
+            session.log_path,
+            f"--- Training run started at {time.ctime()} ---\nCommand: {' '.join(cmd)}\nRun directory: {session.run_dir}\n",
+        )
+
+        env = os.environ.copy()
+        env.setdefault("PYTHONUNBUFFERED", "1")
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=session.run_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+            with self._training_lock:
+                session.process = proc
+                session.stage = "starting"
+                session.stage_message = "Launching training subprocess..."
+                session.last_output_at = time.monotonic()
+                self._persist_training_session(session)
+            self._thread_emit(f"> Spawned training subprocess (pid {proc.pid}).")
+            self._thread_emit(f"> Debug log: {session.log_path}")
+        except Exception as e:
+            session.failed = True
+            session.active = False
+            session.last_error = f"Could not start training subprocess: {e}"
+            self._persist_training_session(session)
+            self._thread_emit(f"> ERROR: {session.last_error}")
+            self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+            self.app.call_from_thread(self._stop_robot)
+            return
+
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                session.last_output_at = time.monotonic()
+                event = parse_training_event_line(raw_line)
+                if event is not None:
+                    self._handle_training_event(session, event)
+                    continue
+
+                self._append_training_log(session.log_path, raw_line.rstrip("\n"))
+                line = raw_line.strip()
+                if not line:
+                    continue
+                self._record_training_tail(session, line)
+                lower_line = line.lower()
+                if (
+                    lower_line.startswith("loading")
+                    or lower_line.startswith("training")
+                    or lower_line.startswith("starting training")
+                    or lower_line.startswith("iter ")
+                    or "warning" in lower_line
+                    or "error" in lower_line
+                    or "saved" in lower_line
+                ):
+                    self._thread_emit(f"> [train] {line}")
+
+            proc.wait()
+        finally:
+            with self._training_lock:
+                session.process = None
+                session.exit_code = proc.returncode if 'proc' in locals() else None
+                if session.completed:
+                    session.active = False
+                elif session.stop_requested:
+                    session.active = False
+                    session.stage = "stopped"
+                    session.stage_message = "Training stopped by user"
+                elif session.exit_code == 0:
+                    session.active = False
+                    session.completed = True
+                    session.stage = "complete"
+                    session.stage_message = "Training completed successfully"
+                    session.adapter_path = adapter_path
+                else:
+                    session.active = False
+                    session.failed = True
+                    session.stage = "failed"
+                    session.stage_message = "Training subprocess exited with an error"
+                    if not session.last_error:
+                        session.last_error = f"Training subprocess exited with code {session.exit_code}"
+                self._persist_training_session(session)
+
+            if session.stop_requested:
+                self._thread_emit(
+                    f"> Training stopped. Logs remain in {session.log_path}"
+                )
+                self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+            elif session.completed:
+                if session.current_iter < session.total_iters:
+                    self.app.call_from_thread(self._set_robot_progress, 1.0)
+                    self._thread_emit("> Training complete! Adapters saved to:")
+                    self._thread_emit(f">   {session.adapter_path}")
+                self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+            else:
+                self._thread_emit(
+                    f"> ERROR: Training failed. See log for details: {session.log_path}"
+                )
+                for line in session.error_tail[-10:]:
+                    self._thread_emit(f">   {line}")
+                self.app.call_from_thread(self.update_status, self._build_training_status_text(session))
+
+            self.app.call_from_thread(self._stop_robot)
+
+    def _training_watchdog(self, session: TrainingSession) -> None:
+        while True:
+            time.sleep(5.0)
+            with self._training_lock:
+                if self._training_session is not session or not session.active:
+                    return
+                silent_for = time.monotonic() - session.last_output_at
+                if silent_for < 20.0:
+                    continue
+                if time.monotonic() - session.last_watchdog_emit_at < 20.0:
+                    continue
+                session.last_watchdog_emit_at = time.monotonic()
+                stage_message = session.stage_message
+                log_path = session.log_path
+            self._thread_emit(
+                f"> Still working… {stage_message} (no new output for {int(silent_for)}s). Log: {log_path}"
+            )
 
     def _run_fallback(
         self, script: str, game_name: str, last_error: str, fallback_model: str
@@ -726,6 +1075,9 @@ class MainView(Vertical):
 
     def update_status(self, status: str) -> None:
         self.query_one("#status_bar", StatusBar).update(status)
+
+    def _set_robot_progress(self, value: float) -> None:
+        self.query_one("#robot_progress", RobotProgressBar).progress = value
 
     # ------------------------------------------------------------------ #
     # Robot Animation Control

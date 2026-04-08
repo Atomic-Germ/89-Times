@@ -110,6 +110,11 @@ shows the backend state; the scrollable output area occupies the middle; the
 | `create SpaceInvaders` | Same — `create`, `make`, `generate`, `play`, `new`, `start` all work |
 | `run easy Tetris` | Generate with a difficulty hint (`easy`, `medium`, `hard`) |
 | `list` | Show all games you have saved so far |
+| `dataset list` | Show the local LoRA training dataset |
+| `dataset train` | Start a LoRA training run with live progress in the UI |
+| `dataset train status` | Show the current or most recent training status |
+| `dataset train logs` | Tail the current or most recent training log |
+| `dataset train stop` | Stop the active training run |
 | `load BreakOut` | Re-launch a previously saved game without regenerating |
 | `preview BreakOut` | Print the saved script to the output area |
 | `delete BreakOut` | Remove a saved game from the library |
