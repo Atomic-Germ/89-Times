@@ -90,6 +90,47 @@ response will work.
 > server is unreachable you will see a warning in the status bar, but the app
 > still opens so you can explore saved games.
 
+### Ollama backend
+
+[Ollama](https://ollama.ai) can be used as an alternative (or complementary)
+backend.  This is especially useful when you want a larger model on a remote
+server to repair code that a smaller local model produced.
+
+1. Install and start Ollama:
+   ```bash
+   ollama serve                       # default: http://localhost:11434
+   ollama pull qwen3:8b               # or any model you prefer
+   ```
+
+2. Enable it in `~/.retrotv/config.toml`:
+   ```toml
+   fix_backend = "ollama"             # route fix requests to Ollama
+
+   [ollama]
+   enabled     = true
+   url         = "http://localhost:11434"
+   model       = "qwen3:8b"
+   # think     = true                 # for thinking-model support
+   ```
+
+3. In the app, manage Ollama models from the prompt:
+   ```
+   ollama status          # check connection
+   ollama list            # list available models
+   ollama pull qwen3:14b  # download a new model
+   ```
+
+**Routing rules:**
+
+| Setting | Behaviour |
+|---------|-----------|
+| `fix_backend = "local"` (default) | All requests go to the primary `backend_url` server |
+| `fix_backend = "ollama"` | Fix/debug-loop requests route to Ollama; generation stays local |
+| `fallback_model = "ollama:qwen3:14b"` | The final fallback retry uses Ollama with the specified model |
+
+The `ollama:` prefix works anywhere a model name is accepted — including
+`fallback_model` in the config file.
+
 ---
 
 ## Running the app
@@ -118,9 +159,14 @@ shows the backend state; the scrollable output area occupies the middle; the
 | `dataset train logs` | Tail the current or most recent training log |
 | `dataset train stop` | Stop the active training run |
 | `load BreakOut` | Re-launch a previously saved game without regenerating |
+| `improve BreakOut` | Ask the model to improve a saved game, then replace it if the new version launches cleanly |
+| `improve BreakOut with better enemy AI and score combos` | Same, but with extra direction for the improvement pass |
 | `preview BreakOut` | Print the saved script to the output area |
 | `delete BreakOut` | Remove a saved game from the library |
 | `config` | Display current backend configuration |
+| `ollama status` | Check Ollama server connection and config |
+| `ollama list` | List models available on the Ollama server |
+| `ollama pull qwen3:14b` | Download a model to the Ollama server |
 | `help` | Show the full command list |
 
 Use **↑ / ↓ arrow keys** to scroll through your command history.
@@ -156,6 +202,7 @@ palette colours.
 ├── main.py            # Textual App entry point; loads CSS, checks backend on mount
 ├── ui.py              # MainView, OutputView, StatusBar — all TUI logic & command dispatch
 ├── backend_client.py  # HTTP client wrapping /v1/chat/completions; strips code fences
+├── ollama_client.py   # Ollama native API client (/api/chat, /api/tags, /api/pull)
 ├── commands.py        # HELP_TEXT registry and CommandHistory (↑/↓ navigation)
 ├── config.py          # Config dataclass + TOML loader (~/.retrotv/config.toml)
 ├── library.py         # GameLibrary — save/load/list/delete scripts in ~/.retrotv/games/
@@ -202,7 +249,7 @@ Items tracked in `design_document.md`:
 
 - **Game library management** — save/load is done; a TUI browser is planned
 - **User-adjustable game parameters** — difficulty flag exists; richer tuning (grid size, lives, speed multiplier) is next
-- **Multi-LLM support** — switch between models via `config.toml` without restarting
+- **Multi-LLM support** — Ollama backend supported; switch between models via `config.toml` without restarting
 - **Streaming output** — show the generated script character-by-character as it arrives
 - **Help command expansion** — context-sensitive tips and examples per command
 - **Syntax highlighting** — Pygments integration for `preview <name>` output

@@ -162,6 +162,14 @@ class BackendClient:
     Client for the local OpenAI-compatible LLM server (llama.cpp, mlx-lm, etc.).
     Uses the /v1/chat/completions endpoint with a messages array.
     Configuration is read from ~/.retrotv/config.toml via load_config().
+
+    When Ollama is enabled in config, generation and fix requests can be
+    routed to the Ollama backend instead.  The routing rules are:
+
+    - ``fix_backend = "ollama"`` → fix_game() uses OllamaClient.
+    - A *model* argument prefixed with ``ollama:`` (e.g. ``"ollama:qwen3:8b"``)
+      routes that specific call to Ollama regardless of fix_backend.
+    - ``fallback_model = "ollama:<model>"`` routes the fallback fix to Ollama.
     """
 
     SYSTEM_PROMPT = (
@@ -237,6 +245,49 @@ class BackendClient:
 
     def __init__(self, config: Config | None = None):
         self.config = config if config is not None else load_config()
+        self._ollama_client = None  # lazy-initialised
+
+    # ---------------------------------------------------------------------- #
+    # Ollama routing helpers
+    # ---------------------------------------------------------------------- #
+
+    def _get_ollama_client(self):
+        """Return (and cache) an OllamaClient instance."""
+        if self._ollama_client is None:
+            from ollama_client import OllamaClient
+            self._ollama_client = OllamaClient(self.config.ollama)
+        return self._ollama_client
+
+    def _should_use_ollama(self, role: str = "generate") -> bool:
+        """
+        Decide whether the given *role* should be handled by Ollama.
+
+        Roles: "generate", "improve", "fix".
+        Currently only ``fix_backend = "ollama"`` activates Ollama for fixes.
+        """
+        if not self.config.ollama.enabled:
+            return False
+        if role == "fix" and self.config.fix_backend == "ollama":
+            return True
+        return False
+
+    @staticmethod
+    def _is_ollama_model(model: str | None) -> tuple[bool, str]:
+        """
+        Check if *model* is an Ollama-prefixed identifier.
+
+        Returns (True, "qwen3:8b") for "ollama:qwen3:8b",
+        or (False, original) otherwise.
+        """
+        if model and model.startswith("ollama:"):
+            return True, model[len("ollama:"):]
+        return False, model or ""
+
+    def is_ollama_running(self) -> bool:
+        """Check if the Ollama server is reachable."""
+        if not self.config.ollama.enabled:
+            return False
+        return self._get_ollama_client().is_server_running()
 
     def generate_game(self, game_name: str, difficulty: str | None = None, description: str | None = None) -> str | None:
         """
@@ -291,6 +342,25 @@ class BackendClient:
         except requests.exceptions.RequestException as e:
             print(f"Request failed: {e}")
             return None
+
+    @staticmethod
+    def build_improve_user_prompt(
+        game_name: str,
+        original_script: str,
+        description: str | None = None,
+    ) -> str:
+        """Build the user prompt for improving an existing saved game."""
+        prompt = (
+            f"Improve the existing {game_name} Pygame game below. "
+            "Keep the same core game identity, but make it more fun, polished, replayable, and robust. "
+            "You may improve visuals, feedback, scorekeeping, difficulty scaling, game feel, structure, and restart flow. "
+            "Use only pygame and Python's standard library. No external assets. "
+            "Output the full improved Python script only."
+        )
+        if description:
+            prompt += f" Additional direction: {description[:120]}"
+        prompt += f"\n\nOriginal script:\n```python\n{original_script}\n```"
+        return prompt
 
     def generate_game_streaming(
         self,
@@ -388,6 +458,80 @@ class BackendClient:
 
         except requests.exceptions.RequestException as e:
             print(f"Streaming request failed: {e}")
+            return None
+
+    def improve_game_streaming(
+        self,
+        game_name: str,
+        original_script: str,
+        description: Optional[str] = None,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> Optional[str]:
+        """Stream an improvement pass for an existing saved game."""
+        user_content = self.build_improve_user_prompt(
+            game_name,
+            original_script,
+            description=description,
+        )
+        payload = {
+            "model": self.config.model,
+            "messages": [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user",   "content": user_content},
+            ],
+            "temperature": self.config.temperature,
+            "max_tokens":  self.config.max_tokens,
+            "stream":      True,
+        }
+
+        try:
+            with requests.post(
+                f"{self.config.backend_url}/v1/chat/completions",
+                json=payload,
+                timeout=self.config.timeout,
+                stream=True,
+            ) as response:
+                if response.status_code != 200:
+                    print(f"Improve streaming error: {response.status_code}")
+                    return None
+
+                full_content = ""
+                line_buf = ""
+                last_stage: Optional[str] = None
+
+                for raw in response.iter_lines():
+                    if not raw:
+                        continue
+                    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                    if not text.startswith("data: "):
+                        continue
+                    data_str = text[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                        delta = chunk["choices"][0]["delta"].get("content", "")
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+
+                    if not delta:
+                        continue
+
+                    full_content += delta
+                    line_buf += delta
+
+                    while "\n" in line_buf:
+                        complete, line_buf = line_buf.split("\n", 1)
+                        stage = detect_stage(complete)
+                        if stage and stage != last_stage:
+                            last_stage = stage
+                            if on_status:
+                                on_status(stage)
+
+                return self._strip_code_fence(full_content) if full_content else None
+
+        except requests.exceptions.RequestException as e:
+            print(f"Improve streaming request failed: {e}")
             return None
 
     @staticmethod
@@ -500,6 +644,24 @@ class BackendClient:
         -------
         Fixed Python script string, or None on error.
         """
+        # ── Ollama routing ───────────────────────────────────────────────────
+        is_ollama, ollama_model = self._is_ollama_model(model)
+        if is_ollama:
+            return self._get_ollama_client().fix_game(
+                script, error, game_name,
+                model=ollama_model or None,
+                prior_errors=prior_errors,
+                on_status=on_status,
+            )
+        if self._should_use_ollama("fix"):
+            return self._get_ollama_client().fix_game(
+                script, error, game_name,
+                model=model,
+                prior_errors=prior_errors,
+                on_status=on_status,
+            )
+
+        # ── Local backend ────────────────────────────────────────────────────
         effective_model = model or self.config.model
 
         # ── Build user message ──────────────────────────────────────────────────

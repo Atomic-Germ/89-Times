@@ -67,6 +67,15 @@ class TrainingSession:
     error_tail: list[str] = field(default_factory=list)
 
 
+@dataclass
+class PendingFallback:
+    script: str
+    game_name: str
+    last_error: str
+    original_prompt: str | None = None
+    save_to_library: bool = True
+
+
 class MainView(Vertical):
 
     def __init__(self, **kwargs) -> None:
@@ -77,9 +86,9 @@ class MainView(Vertical):
         self._training_lock = threading.Lock()
         self._training_session: TrainingSession | None = None
         # Set when the debug loop hits max_retries and a fallback model is available.
-        # Holds (last_script, game_name, last_error) while we wait for the user
+        # Holds the pending script + metadata while we wait for the user
         # to type 'fallback' or 'give up'.
-        self._pending_fallback: tuple[str, str, str] | None = None
+        self._pending_fallback: PendingFallback | None = None
 
     # ------------------------------------------------------------------ #
     # Layout
@@ -191,11 +200,13 @@ class MainView(Vertical):
         # ── dataset add <name> ──────────────────────────────────────────
         dataset_add_m = re.match(r'^dataset\s+add\s+(\w+)$', lower)
         if dataset_add_m:
-            name = dataset_add_m.group(1).capitalize()
-            script = self._library.load_game(name)
-            if not script:
-                output.add_output(f"> ERROR: No saved game named '{name}' found in library.")
+            requested_name = dataset_add_m.group(1)
+            name = self._library.resolve_name(requested_name)
+            if name is None:
+                output.add_output(f"> ERROR: No saved game named '{requested_name}' found in library.")
             else:
+                script = self._library.load_game(name)
+                assert script is not None
                 self._dataset.add_entry(f"Create {name}", script)
                 output.add_output(f"> Added '{name}' from the library into the local dataset.")
             return
@@ -318,10 +329,11 @@ class MainView(Vertical):
         # ── load <name> ───────────────────────────────────────────────
         load_m = re.match(r'^load\s+(\w+)$', lower)
         if load_m:
-            name = load_m.group(1).capitalize()
-            script = self._library.load_game(name)
-            if script is None:
-                output.add_output(f"> ERROR: No saved game named '{name}'.")
+            requested_name = load_m.group(1)
+            name = self._library.resolve_name(requested_name)
+            script = self._library.load_game(requested_name)
+            if name is None or script is None:
+                output.add_output(f"> ERROR: No saved game named '{requested_name}'.")
             else:
                 output.add_output(f"> Launching saved game: {name}")
                 self.update_status(f"◼ LOADING: {name}")
@@ -336,10 +348,11 @@ class MainView(Vertical):
         # ── preview <name> ────────────────────────────────────────────
         preview_m = re.match(r'^preview\s+(\w+)$', lower)
         if preview_m:
-            name = preview_m.group(1).capitalize()
-            script = self._library.load_game(name)
-            if script is None:
-                output.add_output(f"> ERROR: No saved game named '{name}'.")
+            requested_name = preview_m.group(1)
+            name = self._library.resolve_name(requested_name)
+            script = self._library.load_game(requested_name)
+            if name is None or script is None:
+                output.add_output(f"> ERROR: No saved game named '{requested_name}'.")
             else:
                 output.add_output(f"> Script for {name}:")
                 for line in script.splitlines():
@@ -349,11 +362,35 @@ class MainView(Vertical):
         # ── delete <name> ─────────────────────────────────────────────
         delete_m = re.match(r'^delete\s+(\w+)$', lower)
         if delete_m:
-            name = delete_m.group(1).capitalize()
-            if self._library.delete_game(name):
+            requested_name = delete_m.group(1)
+            name = self._library.resolve_name(requested_name)
+            if name is not None and self._library.delete_game(name):
                 output.add_output(f"> Deleted '{name}' from library.")
             else:
-                output.add_output(f"> ERROR: No saved game named '{name}'.")
+                output.add_output(f"> ERROR: No saved game named '{requested_name}'.")
+            return
+
+        # ── improve <name> [desc] ─────────────────────────────────────
+        improve_m = re.match(r'^improve\s+(\w+)(.*)$', command, re.IGNORECASE | re.DOTALL)
+        if improve_m:
+            requested_name = improve_m.group(1)
+            description_raw = improve_m.group(2).strip()
+            description: str | None = description_raw[:120] if description_raw else None
+            name = self._library.resolve_name(requested_name)
+            script = self._library.load_game(requested_name)
+            if name is None or script is None:
+                output.add_output(f"> ERROR: No saved game named '{requested_name}'. Use 'list' to see available games.")
+            else:
+                desc_label = f": {description}" if description else ""
+                output.add_output(f"> Improving saved game: {name}{desc_label}")
+                output.add_output("> If the improved version launches cleanly, it will replace the saved copy and be added to the dataset.")
+                self.update_status(f"◼ IMPROVING: {name}")
+                self._start_robot_coding()
+                threading.Thread(
+                    target=self._improve_game,
+                    args=(name, script, description),
+                    daemon=True,
+                ).start()
             return
 
         # ── config ────────────────────────────────────────────────────
@@ -361,12 +398,17 @@ class MainView(Vertical):
             from config import load_config
             cfg = load_config()
             training = cfg.training
+            ollama = cfg.ollama
             output.add_output("> Current configuration:")
             output.add_output(f">   backend_url      = {cfg.backend_url}")
             output.add_output(f">   model            = {cfg.model}")
             output.add_output(f">   timeout          = {cfg.timeout}s")
             output.add_output(f">   temperature      = {cfg.temperature}")
             output.add_output(f">   max_tokens       = {cfg.max_tokens}")
+            output.add_output(f">   fix_backend      = {cfg.fix_backend}")
+            output.add_output(f">   ollama.enabled   = {ollama.enabled}")
+            output.add_output(f">   ollama.url       = {ollama.url}")
+            output.add_output(f">   ollama.model     = {ollama.model}")
             output.add_output(f">   training.model   = {training.model or '<uses model>'}")
             output.add_output(f">   training.out_dir = {training.output_dir}")
             output.add_output(f">   training.layers  = {training.num_layers}")
@@ -376,6 +418,75 @@ class MainView(Vertical):
             output.add_output(f">   training.batch   = {training.batch_size}")
             output.add_output(f">   training.grad_ck = {training.grad_checkpoint}")
             output.add_output(f">   config file      = ~/.retrotv/config.toml")
+            return
+
+        # ── ollama commands ──────────────────────────────────────────
+        if lower in ("ollama", "ollama status"):
+            from config import load_config
+            cfg = load_config()
+            if not cfg.ollama.enabled:
+                output.add_output(
+                    "> Ollama is not enabled.\n"
+                    ">   Set [ollama] enabled = true in ~/.retrotv/config.toml"
+                )
+                return
+            client = BackendClient(config=cfg)
+            alive = client.is_ollama_running()
+            status = "✅ connected" if alive else "❌ unreachable"
+            output.add_output(f"> Ollama server: {status}")
+            output.add_output(f">   url   = {cfg.ollama.url}")
+            output.add_output(f">   model = {cfg.ollama.model}")
+            output.add_output(f">   think = {cfg.ollama.think}")
+            if cfg.fix_backend == "ollama":
+                output.add_output(">   → Active as fix backend (fix_backend = \"ollama\")")
+            return
+
+        if lower == "ollama list":
+            from config import load_config
+            cfg = load_config()
+            if not cfg.ollama.enabled:
+                output.add_output("> Ollama is not enabled. Set [ollama] enabled = true in config.")
+                return
+            output.add_output("> Querying Ollama for local models…")
+            from ollama_client import OllamaClient
+            oc = OllamaClient(cfg.ollama)
+            models = oc.list_models()
+            if models is None:
+                output.add_output("> ERROR: Could not reach Ollama server.")
+            elif not models:
+                output.add_output("> No models found. Use 'ollama pull <model>' to download one.")
+            else:
+                output.add_output("  ┌──────────────────────────────────────┬──────────────┐")
+                output.add_output("  │ MODEL                                │ SIZE         │")
+                output.add_output("  ├──────────────────────────────────────┼──────────────┤")
+                for m in models:
+                    name = m.get("name", "?")[:36]
+                    size_bytes = m.get("size", 0)
+                    if size_bytes > 1_000_000_000:
+                        size_str = f"{size_bytes / 1_000_000_000:.1f} GB"
+                    elif size_bytes > 1_000_000:
+                        size_str = f"{size_bytes / 1_000_000:.0f} MB"
+                    else:
+                        size_str = f"{size_bytes} B"
+                    output.add_output(f"  │ {name:<36} │ {size_str:<12} │")
+                output.add_output("  └──────────────────────────────────────┴──────────────┘")
+            return
+
+        ollama_pull_m = re.match(r'^ollama\s+pull\s+(\S+)$', lower)
+        if ollama_pull_m:
+            from config import load_config
+            cfg = load_config()
+            if not cfg.ollama.enabled:
+                output.add_output("> Ollama is not enabled. Set [ollama] enabled = true in config.")
+                return
+            model_name = ollama_pull_m.group(1)
+            output.add_output(f"> Pulling '{model_name}' from Ollama registry…")
+            self.update_status(f"◼ OLLAMA: pulling {model_name}")
+            threading.Thread(
+                target=self._ollama_pull_model,
+                args=(model_name,),
+                daemon=True,
+            ).start()
             return
 
         # ── generate (run / create / play / …) ───────────────────────
@@ -544,6 +655,9 @@ class MainView(Vertical):
         )
 
         if outcome == "success":
+            if final_script != script:
+                self._library.save_game(game_name, final_script)
+                self._thread_emit(f"> Updated '{game_name}' in the library with the repaired version.")
             self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
                 self.update_status, f"◼ RUNNING: {game_name}"
@@ -551,7 +665,12 @@ class MainView(Vertical):
         elif outcome == "max_retries":
             self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
-                self._set_pending_fallback, final_script, game_name, last_error
+                self._set_pending_fallback,
+                final_script,
+                game_name,
+                last_error,
+                None,
+                True,
             )
             self.app.call_from_thread(
                 self.update_status, "◼ AWAITING DECISION"
@@ -559,6 +678,27 @@ class MainView(Vertical):
         else:
             self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(self.update_status, "◼ SYSTEM: READY")
+
+    def _ollama_pull_model(self, model_name: str) -> None:
+        """Background thread: pull a model from the Ollama registry."""
+        from config import load_config
+        from ollama_client import OllamaClient
+
+        cfg = load_config()
+        oc = OllamaClient(cfg.ollama)
+
+        def on_progress(status: str) -> None:
+            self.app.call_from_thread(
+                self.update_status,
+                f"◼ OLLAMA: {model_name} — {status}",
+            )
+
+        success = oc.pull_model(model_name, on_progress=on_progress)
+        if success:
+            self._thread_emit(f"> ✅ Model '{model_name}' pulled successfully.")
+        else:
+            self._thread_emit(f"> ❌ Failed to pull model '{model_name}'.")
+        self.app.call_from_thread(self.update_status, "◼ SYSTEM: READY")
 
     def _generate_game(self, game_name: str, difficulty: str | None, description: str | None = None) -> None:
         """Step 1 — ask the LLM for a script (streaming), then hand off to the debug loop."""
@@ -622,6 +762,9 @@ class MainView(Vertical):
         )
 
         if outcome == "success":
+            if final_script != script:
+                self._library.save_game(game_name, final_script)
+                self._thread_emit(f"> Updated '{game_name}' in the library with the validated version.")
             self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
                 self.update_status, f"◼ RUNNING: {game_name}"
@@ -630,7 +773,12 @@ class MainView(Vertical):
             # Store state — next user input will be their decision
             self.app.call_from_thread(self._stop_robot)
             self.app.call_from_thread(
-                self._set_pending_fallback, final_script, game_name, last_error
+                self._set_pending_fallback,
+                final_script,
+                game_name,
+                last_error,
+                prompt_str,
+                True,
             )
             self.app.call_from_thread(
                 self.update_status, "◼ AWAITING DECISION"
@@ -641,11 +789,112 @@ class MainView(Vertical):
                 self.update_status, "◼ SYSTEM: READY"
             )
 
+    def _improve_game(
+        self,
+        game_name: str,
+        original_script: str,
+        description: str | None = None,
+    ) -> None:
+        """Ask the LLM to improve a saved game, then validate it via the debug loop."""
+        from config import load_config
+        client = BackendClient()
+        prompt_str = client.build_improve_user_prompt(
+            game_name,
+            original_script,
+            description=description,
+        )
+        self._thread_emit("> Waiting for LLM to improve the saved game…")
+
+        def on_status(stage: str) -> None:
+            self.app.call_from_thread(
+                self.update_status,
+                f"◼ IMPROVING: {game_name} — {stage}…",
+            )
+
+        def on_fix_status(stage: str) -> None:
+            self.app.call_from_thread(self._start_robot_fixing)
+            self.app.call_from_thread(
+                self.update_status,
+                f"◼ FIXING: {game_name} — {stage}…",
+            )
+
+        script = client.improve_game_streaming(
+            game_name,
+            original_script,
+            description=description,
+            on_status=on_status,
+        )
+        if script is None:
+            self.app.call_from_thread(
+                self.update_status, "◼ ERROR: improvement failed"
+            )
+            self._thread_emit(f"> ERROR: backend returned no improved script for '{game_name}'.")
+            return
+
+        line_count = len(script.splitlines())
+        self._thread_emit(
+            f"> Improved script received ({line_count} lines). Testing before replacing the saved copy…"
+        )
+
+        cfg = load_config()
+        runner = GameRunner(
+            max_retries=cfg.max_retries,
+            crash_wait=cfg.crash_wait,
+        )
+        fallback = cfg.fallback_model.strip() or None
+
+        outcome, final_script, last_error = runner.run_with_debug_loop(
+            script=script,
+            game_name=game_name,
+            backend_client=client,
+            status_cb=self._thread_emit,
+            fallback_model=fallback,
+            on_fix_status=on_fix_status,
+            original_prompt=prompt_str,
+        )
+
+        if outcome == "success":
+            self._library.save_game(game_name, final_script)
+            self._thread_emit(f"> Saved improved '{game_name}' to the library.")
+            self.app.call_from_thread(self._stop_robot)
+            self.app.call_from_thread(
+                self.update_status, f"◼ RUNNING: {game_name}"
+            )
+        elif outcome == "max_retries":
+            self.app.call_from_thread(self._stop_robot)
+            self.app.call_from_thread(
+                self._set_pending_fallback,
+                final_script,
+                game_name,
+                last_error,
+                prompt_str,
+                True,
+            )
+            self.app.call_from_thread(
+                self.update_status, "◼ AWAITING DECISION"
+            )
+        else:
+            self.app.call_from_thread(self._stop_robot)
+            self.app.call_from_thread(
+                self.update_status, "◼ SYSTEM: READY"
+            )
+
     def _set_pending_fallback(
-        self, script: str, game_name: str, last_error: str
+        self,
+        script: str,
+        game_name: str,
+        last_error: str,
+        original_prompt: str | None = None,
+        save_to_library: bool = True,
     ) -> None:
         """Store fallback state (must be called on the main thread)."""
-        self._pending_fallback = (script, game_name, last_error)
+        self._pending_fallback = PendingFallback(
+            script=script,
+            game_name=game_name,
+            last_error=last_error,
+            original_prompt=original_prompt,
+            save_to_library=save_to_library,
+        )
 
     def _handle_fallback_decision(self, command: str) -> None:
         """
@@ -653,7 +902,7 @@ class MainView(Vertical):
         Expected inputs: 'fallback' (or 'f') — or 'give up' / 'quit' / 'stop'.
         """
         assert self._pending_fallback is not None
-        script, game_name, last_error = self._pending_fallback
+        pending = self._pending_fallback
         output = self.query_one("#output_view", OutputView)
         cmd = command.lower().strip()
 
@@ -671,7 +920,14 @@ class MainView(Vertical):
             self.update_status(f"◼ FALLBACK: {fallback_model}")
             threading.Thread(
                 target=self._run_fallback,
-                args=(script, game_name, last_error, fallback_model),
+                args=(
+                    pending.script,
+                    pending.game_name,
+                    pending.last_error,
+                    fallback_model,
+                    pending.original_prompt,
+                    pending.save_to_library,
+                ),
                 daemon=True,
             ).start()
 
@@ -1197,21 +1453,24 @@ class MainView(Vertical):
             )
 
     def _run_fallback(
-        self, script: str, game_name: str, last_error: str, fallback_model: str
+        self,
+        script: str,
+        game_name: str,
+        last_error: str,
+        fallback_model: str,
+        original_prompt: str | None = None,
+        save_to_library: bool = True,
     ) -> None:
         """Final fallback attempt — runs in a background thread."""
         client = BackendClient()
         runner = GameRunner()
+
         def on_fix_status_fb(stage: str) -> None:
             self.app.call_from_thread(self._start_robot_fixing)
             self.app.call_from_thread(
                 self.update_status,
                 f"◼ FALLBACK FIX: {game_name} — {stage}…",
             )
-
-        # Reconstruct prompt for dataset if it succeeds
-        # We don't have the exact difficulty/desc here easily, but a basic prompt is better than nothing
-        prompt_str = f"Create {game_name}"
 
         # Start robot animation for fallback
         self.app.call_from_thread(self._start_robot_fixing)
@@ -1223,8 +1482,11 @@ class MainView(Vertical):
             status_cb=self._thread_emit,
             fallback_model=fallback_model,
             on_fix_status=on_fix_status_fb,
-            original_prompt=prompt_str,
+            original_prompt=original_prompt,
         )
+        if outcome == "success" and save_to_library:
+            self._library.save_game(game_name, final_script)
+            self._thread_emit(f"> Saved fallback-fixed '{game_name}' to the library.")
         self.app.call_from_thread(self._stop_robot)
         status = f"◼ RUNNING: {game_name}" if outcome == "success" else "◼ SYSTEM: READY"
         self.app.call_from_thread(self.update_status, status)

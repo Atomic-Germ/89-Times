@@ -50,6 +50,18 @@ class TrainingConfig:
 
 
 @dataclass
+class OllamaConfig:
+    """Configuration for an Ollama backend server."""
+    enabled:     bool  = False
+    url:         str   = "http://localhost:11434"
+    model:       str   = "qwen3:8b"
+    timeout:     int   = 600
+    temperature: float = 0.6
+    max_tokens:  int   = 81920
+    think:       bool  = False  # separate thinking content on supporting models
+
+
+@dataclass
 class Config:
     backend_url: str   = "http://localhost:8080"
     model:       str   = "bat2140/Qwen3-4B-Instruct-2507-mlx-8Bit"
@@ -59,7 +71,9 @@ class Config:
     max_retries: int   = 5    # debug-loop retry count before offering fallback
     crash_wait:  float = 4.0  # seconds to wait before declaring a game "running"
     fallback_model: str = "introvoyz041/LFM2-8B-A1B-8bit-MLX-mlx-8Bit" # smarter model for the final retry (e.g. "gpt-4o")
+    fix_backend: str   = "local"  # "local" or "ollama" — which backend handles fix_game()
     training: TrainingConfig = field(default_factory=TrainingConfig)
+    ollama: OllamaConfig = field(default_factory=OllamaConfig)
 
 # ------------------------------------------------------------------ #
 # Paths
@@ -89,6 +103,16 @@ max_tokens     = 81920
 max_retries    = 5
 crash_wait     = 4.0   # increase on slow hardware, decrease for faster feedback
 # fallback_model = "gpt-4o"   # uncomment + set to enable smarter-model fallback
+# fix_backend  = "ollama"     # "local" (default) or "ollama" — route fix requests to Ollama
+
+[ollama]
+# enabled     = true
+# url         = "http://localhost:11434"
+# model       = "qwen3:8b"
+# timeout     = 600
+# temperature = 0.6
+# max_tokens  = 81920
+# think       = false          # set true for thinking-model support (Qwen3, etc.)
 
 [training]
 # model = "mlx-community/gemma-4-e4b-it-8bit"  # optional override; defaults to top-level model
@@ -139,6 +163,20 @@ def load_config() -> Config:
         with path.open("rb") as fh:
             data = tomllib.load(fh)
 
+        # ── Ollama section ────────────────────────────────────────────
+        ollama_data = data.get("ollama", {}) or {}
+        default_ollama = OllamaConfig()
+        ollama = OllamaConfig(
+            enabled=bool(ollama_data.get("enabled", default_ollama.enabled)),
+            url=str(ollama_data.get("url", default_ollama.url)),
+            model=str(ollama_data.get("model", default_ollama.model)),
+            timeout=int(ollama_data.get("timeout", default_ollama.timeout)),
+            temperature=float(ollama_data.get("temperature", default_ollama.temperature)),
+            max_tokens=int(ollama_data.get("max_tokens", default_ollama.max_tokens)),
+            think=bool(ollama_data.get("think", default_ollama.think)),
+        )
+
+        # ── Training section ──────────────────────────────────────────
         training_data = data.get("training", {}) or {}
         default_training = TrainingConfig()
         training = TrainingConfig(
@@ -176,7 +214,9 @@ def load_config() -> Config:
             max_retries=int(data.get("max_retries",   Config.max_retries)),
             crash_wait=float(data.get("crash_wait",    Config.crash_wait)),
             fallback_model=str(data.get("fallback_model", Config.fallback_model)),
+            fix_backend=str(data.get("fix_backend", Config.fix_backend)),
             training=training,
+            ollama=ollama,
         )
     except Exception:
         return Config()
@@ -185,6 +225,7 @@ def load_config() -> Config:
 def save_config(config: Config) -> None:
     """Write *config* back to ~/.retrotv/config.toml."""
     training = config.training
+    ollama = config.ollama
     lines = [
         "# RetroTV Game Generator \u2014 configuration\n\n",
         f'backend_url    = "{config.backend_url}"\n',
@@ -194,7 +235,16 @@ def save_config(config: Config) -> None:
         f"max_tokens     = {config.max_tokens}\n",
         f"max_retries    = {config.max_retries}\n",
         f"crash_wait     = {config.crash_wait}\n",
-        f'fallback_model = "{config.fallback_model}"\n\n',
+        f'fallback_model = "{config.fallback_model}"\n',
+        f'fix_backend    = "{config.fix_backend}"\n\n',
+        "[ollama]\n",
+        f"enabled     = {str(ollama.enabled).lower()}\n",
+        f'url         = "{ollama.url}"\n',
+        f'model       = "{ollama.model}"\n',
+        f"timeout     = {ollama.timeout}\n",
+        f"temperature = {ollama.temperature}\n",
+        f"max_tokens  = {ollama.max_tokens}\n",
+        f"think       = {str(ollama.think).lower()}\n\n",
         "[training]\n",
         f'model = "{training.model}"\n',
         f'output_dir = "{training.output_dir}"\n',

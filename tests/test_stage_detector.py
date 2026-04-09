@@ -239,6 +239,40 @@ class TestGenerateGameStreaming:
         assert "import pygame" in result
         assert "INITIALIZING" in statuses
 
+    def test_improve_game_streaming_returns_assembled_script(self):
+        lines = [
+            _sse("import pygame\n"),
+            _sse("pygame.init()\n"),
+            b"data: [DONE]",
+        ]
+        with patch("requests.post", return_value=_make_streaming_response(lines)):
+            result = self._client().improve_game_streaming("Pong", "print('old')")
+        assert result is not None
+        assert "import pygame" in result
+        assert "pygame.init()" in result
+
+    def test_improve_game_streaming_includes_original_script_in_prompt(self):
+        lines = [b"data: [DONE]"]
+        original_script = "import pygame\nprint('old version')\n"
+        with patch("requests.post", return_value=_make_streaming_response(lines)) as mock_post:
+            self._client().improve_game_streaming("Pong", original_script)
+        payload = mock_post.call_args[1]["json"]
+        user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+        assert "Improve the existing Pong Pygame game" in user_msg
+        assert "print('old version')" in user_msg
+
+    def test_improve_game_streaming_includes_extra_direction(self):
+        lines = [b"data: [DONE]"]
+        with patch("requests.post", return_value=_make_streaming_response(lines)) as mock_post:
+            self._client().improve_game_streaming(
+                "Pong",
+                "print('old version')",
+                description="add particles and smarter AI",
+            )
+        payload = mock_post.call_args[1]["json"]
+        user_msg = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+        assert "Additional direction: add particles and smarter AI" in user_msg
+
 
 # --------------------------------------------------------------------------- #
 # FixStageDetector

@@ -15,6 +15,7 @@ HELP_TEXT: dict[str, str] = {
     "run <easy|medium|hard> <name>":       "Generate with a difficulty setting",
     "list":                                "List all saved games in your library",
     "load <name>":                         "Run a previously saved game",
+    "improve <name> [desc]":               "Improve a saved game with optional direction",
     "preview <name>":                      "Print a saved game's script",
     "delete <name>":                       "Delete a saved game from the library",
     "dataset list":                        "List successes in the training dataset",
@@ -27,6 +28,9 @@ HELP_TEXT: dict[str, str] = {
     "dataset train logs":                  "Tail the current / last training log",
     "dataset train stop":                  "Stop the active LoRA training run",
     "config":                              "Show current configuration",
+    "ollama status":                        "Check Ollama server connection",
+    "ollama list":                          "List models available on the Ollama server",
+    "ollama pull <model>":                  "Download a model to the Ollama server",
     "help":                                "Show this help text",
 }
 

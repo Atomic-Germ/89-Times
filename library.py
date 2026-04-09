@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 class GameLibrary:
-    """Save, load, list, and delete generated game scripts."""
+    """Save, load, list, resolve, and delete generated game scripts."""
 
     # ------------------------------------------------------------------ #
     # Directory helpers
@@ -62,11 +62,33 @@ class GameLibrary:
 
         return script_path
 
+    def resolve_name(self, name: str) -> str | None:
+        """Return the actual saved game name for *name*, case-insensitively."""
+        requested = name.strip()
+        if not requested:
+            return None
+
+        script_paths = sorted(self.games_dir.glob("*.py"))
+
+        for script_path in script_paths:
+            if script_path.stem == requested:
+                return script_path.stem
+
+        target = requested.casefold()
+        for script_path in script_paths:
+            if script_path.stem.casefold() == target:
+                return script_path.stem
+
+        return None
+
     def load_game(self, name: str) -> str | None:
         """
         Return the script text for *name*, or None if not found.
         """
-        path = self._script_path(name)
+        resolved = self.resolve_name(name)
+        if resolved is None:
+            return None
+        path = self._script_path(resolved)
         if not path.exists():
             return None
         return path.read_text(encoding="utf-8")
@@ -92,8 +114,12 @@ class GameLibrary:
         Returns:
             True if the game existed and was deleted, False otherwise.
         """
-        script_path = self._script_path(name)
-        meta_path = self._meta_path(name)
+        resolved = self.resolve_name(name)
+        if resolved is None:
+            return False
+
+        script_path = self._script_path(resolved)
+        meta_path = self._meta_path(resolved)
 
         if not script_path.exists():
             return False

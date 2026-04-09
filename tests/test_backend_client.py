@@ -191,3 +191,30 @@ class TestGenerateGameDescription:
         # The prompt must not contain more than 120 z's
         assert "z" * 121 not in user_msg
         assert "z" * 120 in user_msg
+
+
+class TestImproveGameDescription:
+
+    def test_build_improve_prompt_includes_direction(self):
+        prompt = BackendClient.build_improve_user_prompt(
+            "Breakout",
+            "print('old')",
+            description="add combos and screen shake",
+        )
+        assert "Improve the existing Breakout Pygame game" in prompt
+        assert "Additional direction: add combos and screen shake" in prompt
+        assert "print('old')" in prompt
+
+    def test_build_improve_prompt_omits_direction_when_none(self):
+        prompt = BackendClient.build_improve_user_prompt("Pong", "print('old')")
+        assert "Additional direction" not in prompt
+
+    def test_build_improve_prompt_truncates_direction(self):
+        long_desc = "q" * 200
+        prompt = BackendClient.build_improve_user_prompt(
+            "Tetris",
+            "print('old')",
+            description=long_desc,
+        )
+        assert "q" * 121 not in prompt
+        assert "q" * 120 in prompt
