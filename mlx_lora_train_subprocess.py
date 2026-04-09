@@ -67,6 +67,9 @@ def _build_args_namespace(cli_args: argparse.Namespace):
             "data": cli_args.train_dir,
             "train": True,
             "test": False,
+            "fine_tune_type": cli_args.fine_tune_type,
+            "optimizer": cli_args.optimizer,
+            "seed": cli_args.seed,
             "batch_size": cli_args.batch_size,
             "num_layers": cli_args.num_layers,
             "iters": cli_args.iters,
@@ -77,6 +80,16 @@ def _build_args_namespace(cli_args: argparse.Namespace):
             "val_batches": cli_args.val_batches,
             "max_seq_length": cli_args.max_seq_length,
             "save_every": cli_args.save_every,
+            "grad_checkpoint": cli_args.grad_checkpoint,
+            "grad_accumulation_steps": cli_args.grad_accumulation_steps,
+            "clear_cache_threshold": cli_args.clear_cache_threshold,
+            "mask_prompt": cli_args.mask_prompt,
+            "resume_adapter_file": cli_args.resume_adapter_file,
+            "lora_parameters": {
+                "rank": cli_args.lora_rank,
+                "dropout": cli_args.lora_dropout,
+                "scale": cli_args.lora_scale,
+            },
         }
     )
     return types.SimpleNamespace(**config)
@@ -139,6 +152,9 @@ def run_training(cli_args: argparse.Namespace) -> int:
             at=time.time(),
         )
 
+        if args.resume_adapter_file:
+            tracker.set("resuming", f"Loading adapter checkpoint: {args.resume_adapter_file}")
+
         tracker.set("training", "Training LoRA adapter...")
         train_model(
             args=args,
@@ -188,6 +204,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True)
     parser.add_argument("--train-dir", required=True)
     parser.add_argument("--adapter-path", required=True)
+    parser.add_argument("--fine-tune-type", default="lora")
+    parser.add_argument("--optimizer", default="adam")
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-layers", type=int, default=16)
@@ -197,6 +216,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--val-batches", type=int, default=10)
     parser.add_argument("--max-seq-length", type=int, default=2048)
     parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--grad-checkpoint", action="store_true")
+    parser.add_argument("--grad-accumulation-steps", type=int, default=1)
+    parser.add_argument("--clear-cache-threshold", type=int, default=0)
+    parser.add_argument("--mask-prompt", action="store_true")
+    parser.add_argument("--resume-adapter-file", default=None)
+    parser.add_argument("--lora-rank", type=int, default=8)
+    parser.add_argument("--lora-dropout", type=float, default=0.0)
+    parser.add_argument("--lora-scale", type=float, default=20.0)
     return parser
 
 

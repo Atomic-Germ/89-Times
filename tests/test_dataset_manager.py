@@ -71,3 +71,112 @@ def test_prepare_training_data_fails_with_too_few_valid_entries(tmp_path, monkey
     assert result.success is False
     assert result.usable_entries == 1
     assert any("at least 2 valid dataset entries" in err for err in result.errors)
+
+
+class FakeTokenizer:
+    def apply_chat_template(self, messages, tokenize=False):
+        return " ".join(msg["content"] for msg in messages)
+
+    def encode(self, text):
+        return list(range(len(text.split())))
+
+    def decode(self, token_ids, skip_special_tokens=False):
+        return " ".join(f"tok{i}" for i in token_ids)
+
+
+def test_prepare_training_data_chunks_overlong_examples(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: FakeTokenizer(),
+    )
+
+    manager = DatasetManager()
+    long_script = " ".join(f"line{i}" for i in range(30))
+    short_script = "print pong"
+    dataset_entries = [
+        {
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Create LongGame"},
+                {"role": "assistant", "content": long_script},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Create Pong"},
+                {"role": "assistant", "content": short_script},
+            ]
+        },
+    ]
+    Path(manager.dataset_path).write_text(
+        "".join(json.dumps(entry) + "\n" for entry in dataset_entries),
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "chunked-run"
+    result = manager.prepare_training_data(
+        str(run_dir),
+        target_model="fake/model",
+        max_seq_length=8,
+        chunk_overlap=2,
+    )
+
+    assert result.success is True
+    assert result.dataset_format == "text"
+    assert result.overlong_examples >= 1
+    assert result.chunked_examples >= 1
+    assert result.token_length_report_path is not None
+    assert Path(result.token_length_report_path).exists()
+
+    train_lines = [json.loads(line) for line in (run_dir / "train.jsonl").read_text().splitlines() if line.strip()]
+    valid_lines = [json.loads(line) for line in (run_dir / "valid.jsonl").read_text().splitlines() if line.strip()]
+    assert train_lines and valid_lines
+    assert all("text" in row for row in train_lines + valid_lines)
+
+
+def test_analyze_dataset_reports_projected_chunk_count(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: FakeTokenizer(),
+    )
+
+    manager = DatasetManager()
+    dataset_entries = [
+        {
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Create LongGame"},
+                {"role": "assistant", "content": " ".join(f"line{i}" for i in range(30))},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Create Pong"},
+                {"role": "assistant", "content": "print pong"},
+            ]
+        },
+    ]
+    Path(manager.dataset_path).write_text(
+        "".join(json.dumps(entry) + "\n" for entry in dataset_entries),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "analysis.json"
+
+    result = manager.analyze_dataset(
+        target_model="fake/model",
+        max_seq_length=8,
+        chunk_overlap=2,
+        report_path=str(report_path),
+    )
+
+    assert result.success is True
+    assert result.usable_entries == 2
+    assert result.overlong_examples >= 1
+    assert result.projected_examples > result.usable_entries
+    assert result.max_tokens_seen is not None
+    assert result.report_path == str(report_path)
+    assert report_path.exists()

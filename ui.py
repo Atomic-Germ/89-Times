@@ -58,6 +58,8 @@ class TrainingSession:
     stop_requested: bool = False
     exit_code: int | None = None
     adapter_path: str | None = None
+    resume_adapter_file: str | None = None
+    resume_source_run: str | None = None
     last_error: str | None = None
     last_output_at: float = field(default_factory=time.monotonic)
     last_watchdog_emit_at: float = 0.0
@@ -198,6 +200,48 @@ class MainView(Vertical):
                 output.add_output(f"> Added '{name}' from the library into the local dataset.")
             return
 
+        # ── dataset analyze ─────────────────────────────────────────────
+        if lower == "dataset analyze":
+            from config import load_config
+            cfg = load_config()
+            training_cfg = cfg.training
+            target_model = training_cfg.model.strip() or cfg.model
+            report_path = str(self._make_dataset_analysis_report_path())
+            analysis = self._dataset.analyze_dataset(
+                target_model=target_model,
+                max_seq_length=training_cfg.max_seq_length,
+                chunk_overlap=training_cfg.chunk_overlap,
+                report_path=report_path,
+            )
+            if not analysis.success:
+                output.add_output("> ERROR: Dataset analysis failed.")
+                for line in analysis.errors:
+                    output.add_output(f">   {line}")
+                for line in analysis.warnings:
+                    output.add_output(f"> WARNING: {line}")
+                return
+            output.add_output(f"> Dataset analysis for '{target_model}':")
+            output.add_output(f">   usable entries      = {analysis.usable_entries}")
+            output.add_output(f">   invalid entries     = {analysis.invalid_entries}")
+            output.add_output(f">   max_seq_length      = {analysis.max_seq_length}")
+            output.add_output(f">   chunk_overlap       = {analysis.chunk_overlap}")
+            output.add_output(f">   token range         = {analysis.min_tokens_seen}..{analysis.max_tokens_seen}")
+            output.add_output(f">   avg tokens          = {analysis.avg_tokens_seen:.1f}")
+            output.add_output(f">   overlong examples   = {analysis.overlong_examples}")
+            output.add_output(f">   chunked examples    = {analysis.chunked_examples}")
+            output.add_output(f">   projected examples  = {analysis.projected_examples}")
+            if analysis.report_path:
+                output.add_output(f">   report              = {analysis.report_path}")
+            if analysis.longest_examples:
+                output.add_output(">   longest examples:")
+                for row in analysis.longest_examples:
+                    output.add_output(
+                        f">     idx={row['source_index']}  tokens={row['tokens']}  chunks={row['chunks']}"
+                    )
+            for line in analysis.warnings:
+                output.add_output(f"> WARNING: {line}")
+            return
+
         # ── dataset train status ────────────────────────────────────────
         if lower == "dataset train status":
             for line in self._format_training_status_lines():
@@ -223,66 +267,24 @@ class MainView(Vertical):
                 output.add_output("> No active training run to stop.")
             return
 
+        # ── dataset train resume ────────────────────────────────────────
+        if lower == "dataset train resume":
+            checkpoint_info = self._find_latest_resume_adapter()
+            if checkpoint_info is None:
+                output.add_output("> ERROR: No adapter checkpoint found to resume from.")
+                output.add_output("> Run training first, or wait until a checkpoint is saved.")
+                return
+            checkpoint_path, source_run = checkpoint_info
+            self._start_dataset_training(
+                output,
+                resume_adapter_file=checkpoint_path,
+                resume_source_run=source_run,
+            )
+            return
+
         # ── dataset train ───────────────────────────────────────────────
         if lower == "dataset train":
-            active_session = self._get_active_training_session()
-            if active_session is not None:
-                output.add_output("> ERROR: A training run is already active.")
-                output.add_output("> Use 'dataset train status' or 'dataset train stop'.")
-                return
-
-            from config import load_config
-            cfg = load_config()
-            target_model = cfg.model
-            run_dir = self._make_training_run_dir()
-            train_dir = str(run_dir)
-            prep = self._dataset.prepare_training_data(train_dir)
-
-            if not prep.success:
-                output.add_output("> ERROR: Failed to prepare dataset files for training.")
-                for line in prep.errors:
-                    output.add_output(f">   {line}")
-                for line in prep.warnings:
-                    output.add_output(f"> WARNING: {line}")
-                return
-
-            log_path = os.path.join(train_dir, "training_debug.log")
-            events_path = os.path.join(train_dir, "training_events.jsonl")
-            status_path = os.path.join(train_dir, "status.json")
-            session = TrainingSession(
-                target_model=target_model,
-                run_dir=train_dir,
-                log_path=log_path,
-                events_path=events_path,
-                status_path=status_path,
-                started_at=time.time(),
-            )
-            self._set_training_session(session)
-            self._persist_training_session(session)
-
-            output.add_output("> Preparing dataset splits (train.jsonl / valid.jsonl)...")
-            output.add_output(f"> Training run directory: {train_dir}")
-            output.add_output(f"> Dataset ready: train={prep.train_examples} | valid={prep.validation_examples}")
-            if prep.metadata_path:
-                output.add_output(f"> Dataset prep metadata: {prep.metadata_path}")
-            for line in prep.warnings:
-                output.add_output(f"> WARNING: {line}")
-            output.add_output(f"> Starting MLX LoRA training on '{target_model}'.")
-            output.add_output("> Live status will appear here. Use 'dataset train status' or 'dataset train logs' anytime.")
-
-            self.update_status(f"◼ TRAINING: queued — {target_model}")
-            self._start_robot_coding()
-
-            threading.Thread(
-                target=self._run_lora_training,
-                args=(session,),
-                daemon=True,
-            ).start()
-            threading.Thread(
-                target=self._training_watchdog,
-                args=(session,),
-                daemon=True,
-            ).start()
+            self._start_dataset_training(output)
             return
 
         # ── help ──────────────────────────────────────────────────────
@@ -356,14 +358,24 @@ class MainView(Vertical):
 
         # ── config ────────────────────────────────────────────────────
         if lower == "config":
-            cfg = BackendClient().config
+            from config import load_config
+            cfg = load_config()
+            training = cfg.training
             output.add_output("> Current configuration:")
-            output.add_output(f">   backend_url  = {cfg.backend_url}")
-            output.add_output(f">   model        = {cfg.model}")
-            output.add_output(f">   timeout      = {cfg.timeout}s")
-            output.add_output(f">   temperature  = {cfg.temperature}")
-            output.add_output(f">   max_tokens   = {cfg.max_tokens}")
-            output.add_output(f">   config file  = ~/.retrotv/config.toml")
+            output.add_output(f">   backend_url      = {cfg.backend_url}")
+            output.add_output(f">   model            = {cfg.model}")
+            output.add_output(f">   timeout          = {cfg.timeout}s")
+            output.add_output(f">   temperature      = {cfg.temperature}")
+            output.add_output(f">   max_tokens       = {cfg.max_tokens}")
+            output.add_output(f">   training.model   = {training.model or '<uses model>'}")
+            output.add_output(f">   training.out_dir = {training.output_dir}")
+            output.add_output(f">   training.layers  = {training.num_layers}")
+            output.add_output(f">   training.iters   = {training.iters}")
+            output.add_output(f">   training.seq     = {training.max_seq_length}")
+            output.add_output(f">   training.overlap = {training.chunk_overlap}")
+            output.add_output(f">   training.batch   = {training.batch_size}")
+            output.add_output(f">   training.grad_ck = {training.grad_checkpoint}")
+            output.add_output(f">   config file      = ~/.retrotv/config.toml")
             return
 
         # ── generate (run / create / play / …) ───────────────────────
@@ -401,6 +413,99 @@ class MainView(Vertical):
                 return
 
         output.add_output(f"> Unknown command: {command}  (type 'help' for commands)")
+
+    def _start_dataset_training(
+        self,
+        output: OutputView,
+        *,
+        resume_adapter_file: str | None = None,
+        resume_source_run: str | None = None,
+    ) -> None:
+        active_session = self._get_active_training_session()
+        if active_session is not None:
+            output.add_output("> ERROR: A training run is already active.")
+            output.add_output("> Use 'dataset train status' or 'dataset train stop'.")
+            return
+
+        from config import load_config
+        cfg = load_config()
+        training_cfg = cfg.training
+        target_model = training_cfg.model.strip() or cfg.model
+        run_dir = self._make_training_run_dir()
+        train_dir = str(run_dir)
+        prep = self._dataset.prepare_training_data(
+            train_dir,
+            target_model=target_model,
+            max_seq_length=training_cfg.max_seq_length,
+            chunk_overlap=training_cfg.chunk_overlap,
+            pre_split_long_examples=training_cfg.pre_split_long_examples,
+        )
+
+        if not prep.success:
+            output.add_output("> ERROR: Failed to prepare dataset files for training.")
+            for line in prep.errors:
+                output.add_output(f">   {line}")
+            for line in prep.warnings:
+                output.add_output(f"> WARNING: {line}")
+            return
+
+        log_path = os.path.join(train_dir, "training_debug.log")
+        events_path = os.path.join(train_dir, "training_events.jsonl")
+        status_path = os.path.join(train_dir, "status.json")
+        session = TrainingSession(
+            target_model=target_model,
+            run_dir=train_dir,
+            log_path=log_path,
+            events_path=events_path,
+            status_path=status_path,
+            started_at=time.time(),
+            total_iters=training_cfg.iters,
+            resume_adapter_file=resume_adapter_file,
+            resume_source_run=resume_source_run,
+        )
+        self._set_training_session(session)
+        self._persist_training_session(session)
+
+        output.add_output("> Preparing dataset splits (train.jsonl / valid.jsonl)...")
+        output.add_output(f"> Training run directory: {train_dir}")
+        output.add_output(
+            f"> Dataset ready: train={prep.train_examples} | valid={prep.validation_examples} | format={prep.dataset_format}"
+        )
+        if prep.max_tokens_seen is not None:
+            output.add_output(
+                f"> Token analysis: longest example = {prep.max_tokens_seen} tokens, limit = {prep.max_seq_length}"
+            )
+        if prep.metadata_path:
+            output.add_output(f"> Dataset prep metadata: {prep.metadata_path}")
+        if prep.token_length_report_path:
+            output.add_output(f"> Token length report: {prep.token_length_report_path}")
+        for line in prep.warnings:
+            output.add_output(f"> WARNING: {line}")
+        if resume_adapter_file:
+            output.add_output(f"> Resuming from adapter checkpoint: {resume_adapter_file}")
+            if resume_source_run:
+                output.add_output(f"> Checkpoint source run: {resume_source_run}")
+            output.add_output(f"> Continuing LoRA training on '{target_model}'.")
+        else:
+            output.add_output(f"> Starting MLX LoRA training on '{target_model}'.")
+        output.add_output(
+            f"> Training config: layers={training_cfg.num_layers} | batch={training_cfg.batch_size} | iters={training_cfg.iters} | grad_ckpt={training_cfg.grad_checkpoint}"
+        )
+        output.add_output("> Live status will appear here. Use 'dataset train status' or 'dataset train logs' anytime.")
+
+        self.update_status(f"◼ TRAINING: queued — {target_model}")
+        self._start_robot_coding()
+
+        threading.Thread(
+            target=self._run_lora_training,
+            args=(session,),
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._training_watchdog,
+            args=(session,),
+            daemon=True,
+        ).start()
 
     # ------------------------------------------------------------------ #
     # Backend generation + debug loop (runs in a thread)
@@ -612,6 +717,8 @@ class MainView(Vertical):
             "stop_requested": session.stop_requested,
             "exit_code": session.exit_code,
             "adapter_path": session.adapter_path,
+            "resume_adapter_file": session.resume_adapter_file,
+            "resume_source_run": session.resume_source_run,
             "last_error": session.last_error,
         }
         try:
@@ -622,8 +729,13 @@ class MainView(Vertical):
         except Exception:
             pass
 
+    def _training_runs_root(self) -> Path:
+        from config import load_config
+        output_dir = load_config().training.output_dir
+        return Path(os.path.expanduser(output_dir))
+
     def _make_training_run_dir(self) -> Path:
-        root = Path.home() / ".retrotv" / "training" / "runs"
+        root = self._training_runs_root()
         root.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         for idx in range(100):
@@ -636,8 +748,38 @@ class MainView(Vertical):
         fallback.mkdir(parents=True, exist_ok=False)
         return fallback
 
+    def _make_dataset_analysis_report_path(self) -> Path:
+        root = self._training_runs_root()
+        root.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        return root / f"dataset-analysis-{stamp}.json"
+
+    def _find_latest_resume_adapter(self) -> tuple[str, str] | None:
+        root = self._training_runs_root()
+        if not root.exists():
+            return None
+
+        checkpoint_candidates = sorted(
+            root.glob("run-*/adapters_*/*_adapters.safetensors"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if checkpoint_candidates:
+            checkpoint = checkpoint_candidates[0]
+            return str(checkpoint), str(checkpoint.parents[1])
+
+        final_adapter_candidates = sorted(
+            root.glob("run-*/adapters_*/adapters.safetensors"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if final_adapter_candidates:
+            checkpoint = final_adapter_candidates[0]
+            return str(checkpoint), str(checkpoint.parents[1])
+        return None
+
     def _latest_training_status_path(self) -> Path | None:
-        root = Path.home() / ".retrotv" / "training" / "runs"
+        root = self._training_runs_root()
         if not root.exists():
             return None
         status_files = sorted(
@@ -712,6 +854,8 @@ class MainView(Vertical):
         lines.append(f">   log_path   = {snapshot.get('log_path', 'unknown')}")
         if snapshot.get("adapter_path"):
             lines.append(f">   adapter    = {snapshot['adapter_path']}")
+        if snapshot.get("resume_adapter_file"):
+            lines.append(f">   resumed    = {snapshot['resume_adapter_file']}")
         if snapshot.get("exit_code") is not None:
             lines.append(f">   exit_code  = {snapshot['exit_code']}")
         if snapshot.get("last_error"):
@@ -881,22 +1025,38 @@ class MainView(Vertical):
         """Run LoRA training inside an isolated subprocess and stream status back into the UI."""
         helper_path = Path(__file__).with_name("mlx_lora_train_subprocess.py")
         adapter_path = os.path.join(session.run_dir, "adapters_89times_custom")
+        from config import load_config
+        training_cfg = load_config().training
         cmd = [
             sys.executable,
             str(helper_path),
             "--model", session.target_model,
             "--train-dir", session.run_dir,
             "--adapter-path", adapter_path,
-            "--iters", str(session.total_iters),
-            "--batch-size", "1",
-            "--num-layers", "16",
-            "--learning-rate", "1e-5",
-            "--steps-per-report", "10",
-            "--steps-per-eval", "100",
-            "--val-batches", "10",
-            "--max-seq-length", "2048",
-            "--save-every", "100",
+            "--fine-tune-type", training_cfg.fine_tune_type,
+            "--optimizer", training_cfg.optimizer,
+            "--seed", str(training_cfg.seed),
+            "--iters", str(training_cfg.iters),
+            "--batch-size", str(training_cfg.batch_size),
+            "--num-layers", str(training_cfg.num_layers),
+            "--learning-rate", str(training_cfg.learning_rate),
+            "--steps-per-report", str(training_cfg.steps_per_report),
+            "--steps-per-eval", str(training_cfg.steps_per_eval),
+            "--val-batches", str(training_cfg.val_batches),
+            "--max-seq-length", str(training_cfg.max_seq_length),
+            "--save-every", str(training_cfg.save_every),
+            "--grad-accumulation-steps", str(training_cfg.grad_accumulation_steps),
+            "--clear-cache-threshold", str(training_cfg.clear_cache_threshold),
+            "--lora-rank", str(training_cfg.lora_rank),
+            "--lora-dropout", str(training_cfg.lora_dropout),
+            "--lora-scale", str(training_cfg.lora_scale),
         ]
+        if training_cfg.grad_checkpoint:
+            cmd.append("--grad-checkpoint")
+        if training_cfg.mask_prompt:
+            cmd.append("--mask-prompt")
+        if session.resume_adapter_file:
+            cmd.extend(["--resume-adapter-file", session.resume_adapter_file])
 
         self._append_training_log(
             session.log_path,
@@ -924,6 +1084,8 @@ class MainView(Vertical):
                 self._persist_training_session(session)
             self._thread_emit(f"> Spawned training subprocess (pid {proc.pid}).")
             self._thread_emit(f"> Debug log: {session.log_path}")
+            if session.resume_adapter_file:
+                self._thread_emit(f"> Resume checkpoint: {session.resume_adapter_file}")
         except Exception as e:
             session.failed = True
             session.active = False
@@ -949,6 +1111,8 @@ class MainView(Vertical):
                     continue
                 self._record_training_tail(session, line)
                 lower_line = line.lower()
+                if "insufficient memory" in lower_line or "outofmemory" in lower_line:
+                    session.last_error = line
                 if (
                     lower_line.startswith("loading")
                     or lower_line.startswith("training")
@@ -957,6 +1121,7 @@ class MainView(Vertical):
                     or "warning" in lower_line
                     or "error" in lower_line
                     or "saved" in lower_line
+                    or "memory" in lower_line
                 ):
                     self._thread_emit(f"> [train] {line}")
 
@@ -983,7 +1148,11 @@ class MainView(Vertical):
                     session.stage = "failed"
                     session.stage_message = "Training subprocess exited with an error"
                     if not session.last_error:
-                        session.last_error = f"Training subprocess exited with code {session.exit_code}"
+                        memory_line = next(
+                            (line for line in reversed(session.error_tail) if "memory" in line.lower()),
+                            None,
+                        )
+                        session.last_error = memory_line or f"Training subprocess exited with code {session.exit_code}"
                 self._persist_training_session(session)
 
             if session.stop_requested:
@@ -1001,6 +1170,8 @@ class MainView(Vertical):
                 self._thread_emit(
                     f"> ERROR: Training failed. See log for details: {session.log_path}"
                 )
+                if session.last_error and "memory" in session.last_error.lower():
+                    self._thread_emit("> HINT: This looks like a Metal GPU memory failure. Chunking + gradient checkpointing should help, but you may still need a smaller model or fewer LoRA layers.")
                 for line in session.error_tail[-10:]:
                     self._thread_emit(f">   {line}")
                 self.app.call_from_thread(self.update_status, self._build_training_status_text(session))

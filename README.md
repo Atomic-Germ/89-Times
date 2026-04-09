@@ -111,7 +111,9 @@ shows the backend state; the scrollable output area occupies the middle; the
 | `run easy Tetris` | Generate with a difficulty hint (`easy`, `medium`, `hard`) |
 | `list` | Show all games you have saved so far |
 | `dataset list` | Show the local LoRA training dataset |
+| `dataset analyze` | Analyze token lengths and projected chunking for training |
 | `dataset train` | Start a LoRA training run with live progress in the UI |
+| `dataset train resume` | Continue training from the latest saved adapter checkpoint |
 | `dataset train status` | Show the current or most recent training status |
 | `dataset train logs` | Tail the current or most recent training log |
 | `dataset train stop` | Stop the active training run |
